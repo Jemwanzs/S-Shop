@@ -9,6 +9,10 @@ needed): what a user or operator notices, then the roadmap number and module lin
 
 ---
 
+## 2026-11-29
+
+- **Tenant Administrators can approve their own requests of every type**: sale cancellations, refunds, expenses and credit write-offs included, plus steps assigned to others and later levels — with a reason, recorded in the audit trail. Waiting requests became actionable at once. Switch: Settings → Workflow engine → *Allow Tenant Administrator Approval Override*. (205, [approvals](modules/15-approvals.md))
+
 ## 2026-11-28
 
 - **No stock received twice while waiting for approval**: choosing a product or scanning a label shows receipts of it still waiting (who sent it, who approves it) with *Notify approver*; the same delivery, or a unique item label already waiting, is refused; another delivery stays possible unless your business blocks it (Settings → Stock → Stock Receiving Controls). (203, [stock](modules/07-stock.md))

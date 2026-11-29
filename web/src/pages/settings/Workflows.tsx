@@ -64,7 +64,7 @@ export function WorkflowSettings() {
     : a.approver_type === "user" ? users.data?.find((u) => u.id === a.approver_user_id)?.name ?? "User"
     : t(APPROVER[a.approver_type]);
   const levelName = (l: WorkflowLevel) => approversOf(l).map(approverName).join(` ${t("or")} `);
-  // Roadmap 150: Tenant Administrator self-approval (on unless the business switched it off; never for money actions).
+  // Roadmap 150/205: the Tenant Administrator approval override (on unless the business switched it off; every approval type).
   const selfApproval = data?.settings.security?.admin_self_approval ?? true;
   const policy = useMutation({
     mutationFn: (on: boolean) => api("/settings/approval-policy", { method: "PUT", body: { admin_self_approval: on } }),
@@ -81,7 +81,7 @@ export function WorkflowSettings() {
   const loneAdmin = (data?.full_access_people ?? 2) <= 1;
   const selfApprovalOn = data?.settings.security?.admin_self_approval ?? true;
   /** A level only full access decides, in a business with one full-access person who cannot approve their own request. */
-  const deadlock = (w: WorkflowRow, l: WorkflowLevel) => loneAdmin && (!selfApprovalOn || !!w.self_approval_protected) && approversOf(l).every((a) => a.approver_type === "admin");
+  const deadlock = (_w: WorkflowRow, l: WorkflowLevel) => loneAdmin && !selfApprovalOn && approversOf(l).every((a) => a.approver_type === "admin");
   const loneAdminWarning = t("Only one person has full access, and nobody approves their own request — requests they make at this step can never be approved. Choose a role or a specific person here, or give a second person full access.");
   const conditionText = (w: WorkflowRow) => {
     const parts = [];
@@ -102,20 +102,20 @@ export function WorkflowSettings() {
   return (
     <SettingsPage
       title="Workflow engine"
-      description="Step 1 — the initiator (anyone with the permission). Then each approval level in order. Requesters never approve their own requests (a Tenant Administrator may, when allowed below), and nobody approves two levels of the same request."
+      description="Step 1 — the initiator (anyone with the permission). Then each approval level in order. Requesters never approve their own requests and nobody approves two levels of the same request — except the Tenant Administrator, when allowed below."
       loading={isLoading}
     >
       <Card>
         <div className="flex items-start gap-3 py-3">
           <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
           <div className="min-w-0 flex-1">
-            <div className="font-medium">{t("Allow Tenant Administrator self-approval")}</div>
+            <div className="font-medium">{t("Allow Tenant Administrator Approval Override")}</div>
             <p className="text-xs text-muted-foreground">
-              {t("A Tenant Administrator may approve their own request when they are among its approvers — always by pressing Approve, and recorded as self-approved. Never for refunds, cancellations, credit write-offs or recalls, expenses or counter discounts. Switch off for strict separation of duties.")}
+              {t("On: the Tenant Administrator (only that role — not other administrators, managers or approvers) may approve or reject their own requests, decide steps assigned to other approvers, and decide a later level of a request they already decided — every approval type, one by one or in bulk, always by pressing Approve with a reason, and recorded in the audit trail. Off: standard maker-checker and approval assignments apply.")}
             </p>
-            {selfApproval && <p className="mt-1 text-xs text-warning">{t("On: a Tenant Administrator can approve their own sensitive requests (product, stock, transfer and import approvals).")}</p>}
+            {selfApproval && <p className="mt-1 text-xs text-warning">{t("On: requests a Tenant Administrator makes (including cancellations, refunds, expenses and credit write-offs) can be approved by that same Tenant Administrator. Switch off for strict separation of duties.")}</p>}
           </div>
-          <Switch checked={selfApproval} disabled={policy.isPending} onCheckedChange={(v) => policy.mutate(v)} aria-label={t("Allow Tenant Administrator self-approval")} />
+          <Switch checked={selfApproval} disabled={policy.isPending} onCheckedChange={(v) => policy.mutate(v)} aria-label={t("Allow Tenant Administrator Approval Override")} />
         </div>
       </Card>
       <Card>

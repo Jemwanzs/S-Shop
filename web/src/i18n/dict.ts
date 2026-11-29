@@ -445,6 +445,13 @@ export const DICT: Record<string, [string, string, string]> = {
   "Every receipt is recorded in the inventory ledger.": ["Kila upokeaji unarekodiwa kwenye leja ya hifadhi.", "Chaque réception est inscrite au registre d'inventaire.", "يُسجّل كل استلام في دفتر المخزون."],
   "First stock load when starting with S'Shop": ["Stoki ya kwanza unapoanza na S'Shop", "Premier chargement de stock dans S'Shop", "أول تحميل للمخزون عند البدء بـ S'Shop"],
   "Make it sellable with this stock": ["Iwezeshe kuuzwa na stoki hii", "La rendre vendable avec ce stock", "اجعله قابلًا للبيع بهذا المخزون"],
+  // Roadmap 205: Tenant Administrator approval override.
+  "Allow Tenant Administrator Approval Override": ["Ruhusu Msimamizi Mkuu kupitisha idhini", "Autoriser le contournement d'approbation par l'administrateur", "السماح لمسؤول المستأجر بتجاوز الموافقة"],
+  "Your own request — as Tenant Administrator you may approve it (recorded as a self-approval)": ["Ombi lako mwenyewe — kama Msimamizi Mkuu unaweza kuliidhinisha (linarekodiwa kama kujiidhinisha)", "Votre propre demande — en tant qu'administrateur, vous pouvez l'approuver (enregistrée comme auto-approbation)", "طلبك الخاص — بصفتك مسؤول المستأجر يمكنك اعتماده (يُسجَّل كاعتماد ذاتي)"],
+  "You decided an earlier level — as Tenant Administrator you may also decide this one (recorded)": ["Uliamua ngazi iliyotangulia — kama Msimamizi Mkuu unaweza pia kuamua hii (inarekodiwa)", "Vous avez décidé un niveau précédent — en tant qu'administrateur, vous pouvez aussi décider celui-ci (enregistré)", "لقد قررت مستوى سابقًا — بصفتك مسؤول المستأجر يمكنك أيضًا تقرير هذا المستوى (يُسجَّل)"],
+  "Give a reason for the Tenant Administrator override": ["Toa sababu ya kupitisha kama Msimamizi Mkuu", "Indiquez la raison du contournement par l'administrateur", "اذكر سبب تجاوز مسؤول المستأجر"],
+  "Reason (Tenant Administrator override)": ["Sababu (kupitisha kama Msimamizi Mkuu)", "Raison (contournement par l'administrateur)", "السبب (تجاوز مسؤول المستأجر)"],
+  "Tenant Administrator override": ["Kupitisha kama Msimamizi Mkuu", "Contournement par l'administrateur", "تجاوز مسؤول المستأجر"],
   // Roadmap 203/204: pending stock receipts; product name appearance.
   "Stock Receiving Pending Approval": ["Upokeaji wa stoki unasubiri idhini", "Réception de stock en attente d'approbation", "استلام المخزون بانتظار الموافقة"],
   "Waiting for approval at this branch": ["Inasubiri idhini katika tawi hili", "En attente d'approbation dans cette succursale", "بانتظار الموافقة في هذا الفرع"],

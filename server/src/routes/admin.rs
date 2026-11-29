@@ -67,7 +67,6 @@ async fn get_settings(State(state): State<AppState>, ctx: Ctx) -> AppResult<Json
             let rule = workflows.iter().find(|w| w.action == a.key);
             json!({
                 "action": a.key, "label": a.label, "uses_amount": a.uses_amount, "uses_category": a.uses_category,
-                "self_approval_protected": workflow::PROTECTED_FROM_SELF_APPROVAL.contains(&a.key),
                 "enabled": rule.map(|r| r.enabled).unwrap_or(false),
                 "levels": rule.map(|r| json!(r.levels)).unwrap_or_else(|| json!([{ "approver_type": "admin" }])),
                 "conditions": rule.map(|r| json!(r.conditions)).unwrap_or_else(|| json!({})),

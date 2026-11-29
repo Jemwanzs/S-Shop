@@ -48,6 +48,13 @@ const ACTION_LABEL: Record<string, string> = {
   "data.import": "Data import",
 };
 
+/** Roadmap 205: what deciding this request means for a Tenant Administrator using the approval override. */
+const OVERRIDE_NOTE: Record<string, string> = {
+  own_request: "Your own request — as Tenant Administrator you may approve it (recorded as a self-approval)",
+  repeated_level: "You decided an earlier level — as Tenant Administrator you may also decide this one (recorded)",
+};
+const REASON_NEEDED = "Give a reason for the Tenant Administrator override";
+
 /** Roadmap 148: a request nobody can decide — why, and the controlled ways forward (never approved automatically). */
 function StuckNote({ a }: { a: Approval }) {
   if (a.status !== "pending" || !a.stuck) return null;
@@ -226,6 +233,9 @@ export default function Approvals() {
                 <div>
                   <p className="num text-[11px] text-muted-foreground">{t("Ref")} REQ-{a.id.slice(0, 8).toUpperCase()}</p>
                   <p className="font-medium">{a.summary}</p>
+                  {a.status === "pending" && a.admin_override && (
+                    <p className="mt-1 flex items-start gap-1.5 text-xs text-primary" data-testid="admin-override"><ShieldCheck className="mt-px h-3.5 w-3.5 shrink-0" /> {t(OVERRIDE_NOTE[a.admin_override])}</p>
+                  )}
                   {a.action === "stock.transfer" && isTransferPayload(a.payload) && <div className="mt-2"><TransferApprovalLines p={a.payload} /></div>}
                   {a.action === "website.publish" && <div className="mt-2"><PublicationApprovalLines id={a.entity_id} /></div>}
                   {a.action === "sale.edit" && Array.isArray((a.payload as { changes?: unknown })?.changes) && (
@@ -257,7 +267,7 @@ export default function Approvals() {
                   <ol className="space-y-1 border-s-2 ps-3 text-xs">
                     {a.decisions.map((d, n) => (
                       <li key={n} className={d.decision === "approved" ? "text-success" : "text-destructive"}>
-                        {decisionStep(a, d)} {d.decision} by {d.user_name}{d.self_approved && ` · ${t("self-approved (Tenant Administrator)")}`} · {ago(d.at)}{d.comments && <span className="text-muted-foreground"> — “{d.comments}”</span>}
+                        {decisionStep(a, d)} {d.decision} by {d.user_name}{d.self_approved && ` · ${t("self-approved (Tenant Administrator)")}`}{d.repeated_level && ` · ${t("Tenant Administrator override")}`} · {ago(d.at)}{d.comments && <span className="text-muted-foreground"> — “{d.comments}”</span>}
                       </li>
                     ))}
                   </ol>
@@ -319,7 +329,7 @@ export default function Approvals() {
                 <ol className="space-y-1 border-s-2 ps-3 text-xs">
                   {details.decisions.map((d, n) => (
                     <li key={n} className={d.decision === "approved" ? "text-success" : "text-destructive"}>
-                      {decisionStep(details, d)} {t(d.decision)} {t("by")} {d.user_name}{d.self_approved && ` · ${t("self-approved (Tenant Administrator)")}`} · {dateTime(d.at)}{d.comments && <span className="text-muted-foreground"> — “{d.comments}”</span>}
+                      {decisionStep(details, d)} {t(d.decision)} {t("by")} {d.user_name}{d.self_approved && ` · ${t("self-approved (Tenant Administrator)")}`}{d.repeated_level && ` · ${t("Tenant Administrator override")}`} · {dateTime(d.at)}{d.comments && <span className="text-muted-foreground"> — “{d.comments}”</span>}
                     </li>
                   ))}
                 </ol>
@@ -336,12 +346,16 @@ export default function Approvals() {
         description={deciding?.approval.summary}
         footer={
           <ActionButton className="w-full md:w-auto" variant={deciding?.approve ? "success" : "destructive"} online busy={decide.isPending}
-            busyLabel={deciding?.approve ? "Approving…" : "Rejecting…"} onAction={() => decide.mutateAsync()}>
+            busyLabel={deciding?.approve ? "Approving…" : "Rejecting…"} blockedBy={[!!deciding?.approve && !!deciding.approval.admin_override && !comments.trim() && REASON_NEEDED]} onAction={() => decide.mutateAsync()}>
             {deciding?.returned ? "Return for correction" : deciding?.approve ? (deciding.approval.action === "website.publish" && deciding.approval.level >= deciding.approval.levels ? "Approve & Publish" : "Approve") : "Reject"}
           </ActionButton>
         }
       >
-        <Field label="Comment" optional><Textarea value={comments} onChange={(e) => setComments(e.target.value)} /></Field>
+        {deciding?.approve && deciding.approval.admin_override ? (
+          <Field label="Reason (Tenant Administrator override)" hint={t(OVERRIDE_NOTE[deciding.approval.admin_override])}><Textarea value={comments} onChange={(e) => setComments(e.target.value)} /></Field>
+        ) : (
+          <Field label="Comment" optional><Textarea value={comments} onChange={(e) => setComments(e.target.value)} /></Field>
+        )}
       </ResponsiveDialog>
     </>
   );
@@ -393,7 +407,7 @@ function BulkDecide({ decision, requests, onChange, onClose, onDone }: {
         <div className="flex w-full gap-2 md:w-auto">
           <Button variant="outline" className="flex-1 md:flex-none" onClick={onClose}>{t("Cancel")}</Button>
           <ActionButton className="flex-1 md:flex-none" variant={decision === "approve" ? "success" : "destructive"} online busy={send.isPending} busyLabel="Working…"
-            onAction={() => send.mutateAsync()}>
+            blockedBy={[decision === "approve" && requests.some((r) => r.admin_override) && !comment.trim() && REASON_NEEDED]} onAction={() => send.mutateAsync()}>
             {decision === "approve" ? t("Approve") : t("Reject")} {count(requests.length)}
           </ActionButton>
         </div>
@@ -437,7 +451,7 @@ function BulkDecide({ decision, requests, onChange, onClose, onDone }: {
             <Layers className="h-4 w-4 shrink-0" />
             {t("Each request is checked and decided on its own: a request with more levels only moves to its next level; one already handled or no longer yours is reported, not decided.")}
           </p>
-          <Field label="Comment (saved on every request)" optional>
+          <Field label={requests.some((r) => r.admin_override) && decision === "approve" ? "Reason (saved on every request — includes a Tenant Administrator override)" : "Comment (saved on every request)"} optional={!(requests.some((r) => r.admin_override) && decision === "approve")}>
             <Textarea value={comment} onChange={(e) => setComment(e.target.value)} placeholder={t("e.g. Products confirmed for deactivation following the catalogue review")} />
           </Field>
         </div>

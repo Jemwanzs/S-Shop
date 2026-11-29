@@ -142,7 +142,7 @@ pub struct SecuritySettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<crate::sessions::SessionPolicy>,
     /// Roadmap 150: a verified Tenant Administrator may approve their own request when they are among the step's
-    /// approvers (never for protected actions — `workflow::PROTECTED_FROM_SELF_APPROVAL`). On unless the business
+    /// approvers (roadmap 205: every approval type, and later levels they already decided). On unless the business
     /// switches it off for strict separation of duties.
     pub admin_self_approval: bool,
 }

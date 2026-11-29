@@ -764,7 +764,7 @@
             "Settings → Workflow engine: choose an action (e.g. product deactivation, stock adjustment, expense).",
             "Turn on Require approval. In each level, Add approver… for every role or person who may decide it (Administrator, Branch manager, a role, a person) — any one of them decides the level; the first decision counts.",
             "Add level for a second or third approval in order; optionally limit when it applies (amount, branches, requester's role, categories), then Save.",
-            "Allow Tenant Administrator self-approval (top of the page): on, you can approve your own requests by pressing Approve; switch it off for strict separation of duties. Refunds, cancellations, credit write-offs, expenses and discounts always need a second person."
+            "Allow Tenant Administrator Approval Override (top of the page): on, the Tenant Administrator can approve or reject their own requests of every type (including cancellations, refunds and expenses), decide steps assigned to others and later levels, by pressing Approve with a reason — all recorded in the audit trail. Switch it off for strict separation of duties."
           ]
         },
         {

@@ -500,6 +500,8 @@ export interface Approval {
   why_message: string;
   /** Nobody can decide the current step. */
   stuck: "only_requester" | "no_one" | null;
+  /** Roadmap 205: deciding it uses the Tenant Administrator approval override (own request / a later level). */
+  admin_override?: "own_request" | "repeated_level" | null;
   /** Roadmap 151: the requester's reason, and the bulk submission the request belongs to. */
   note?: string;
   bulk_ref?: string | null;
@@ -508,7 +510,7 @@ export interface Approval {
   synced_at: string | null;
   level: number;
   levels: number;
-  decisions: { level: number; step_id?: string | null; user_name: string; decision: "approved" | "rejected"; comments: string; at: string; /** Roadmap 150 */ self_approved?: boolean; /** Roadmap 151 */ bulk_ref?: string | null }[];
+  decisions: { level: number; step_id?: string | null; user_name: string; decision: "approved" | "rejected"; comments: string; at: string; /** Roadmap 150 */ self_approved?: boolean; /** Roadmap 151 */ bulk_ref?: string | null; /** Roadmap 205 */ repeated_level?: boolean; assignment_override?: boolean }[];
   /** The chain of steps the request follows (ids are stable across workflow edits). */
   steps: { id?: string | null }[];
 }

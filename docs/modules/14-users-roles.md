@@ -31,7 +31,7 @@ administrator must remain.
 The Tenant Administrator role is the business's system role: the only role with full access (`*`); its name cannot be
 changed, full access cannot be given to another role, and its administrators may switch off optional permissions
 (roadmap 183, below). It is the only role that can use the
-self-approval exception of the workflow engine ([module 15](15-approvals.md#tenant-administrator-self-approval-roadmap-150)),
+self-approval exception of the workflow engine ([module 15](15-approvals.md#tenant-administrator-self-approval-roadmap-150--the-approval-override-roadmap-205)),
 and only a Tenant Administrator changes that policy.
 
 ## Default roles

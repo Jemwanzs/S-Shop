@@ -30,7 +30,6 @@ export interface WorkflowRow {
   enabled: boolean;
   levels: WorkflowLevel[];
   /** Roadmap 150: money-related actions a Tenant Administrator never approves themselves. */
-  self_approval_protected?: boolean;
   conditions: { branch_ids?: string[]; role_ids?: string[]; category_ids?: string[] };
   min_amount: Money | null;
 }

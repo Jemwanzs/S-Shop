@@ -136,6 +136,8 @@ struct Item {
     why_message: String,
     /// Nobody can decide the current step: "only_requester" (the only eligible person made the request) or "no_one".
     stuck: Option<&'static str>,
+    /// Roadmap 205: deciding it uses the Tenant Administrator approval override — "own_request" or "repeated_level".
+    admin_override: Option<&'static str>,
 }
 
 /// The people a step designates — "who approves next". Administrators may decide any step, so they are listed only for
@@ -272,6 +274,11 @@ async fn list(State(state): State<AppState>, ctx: Ctx, Query(q): Query<ListQuery
                 (Vec::new(), None)
             };
             let assigned_to = if pending { workflow::step_label(&mut conn, row.step()).await? } else { String::new() };
+            let admin_override = match why {
+                Some(workflow::Why::SelfApproval) if can_decide => Some("own_request"),
+                Some(workflow::Why::Eligible) if can_decide && decided.contains(&ctx.user_id) => Some("repeated_level"),
+                _ => None,
+            };
             let why = why.filter(|w| !w.may_decide());
             let why_message = why.map(|w| w.message().to_string()).unwrap_or_default();
             let levels = row.total();
@@ -279,7 +286,7 @@ async fn list(State(state): State<AppState>, ctx: Ctx, Query(q): Query<ListQuery
             // stored payload keeps the full codes the approved action needs.
             let mut row = row;
             super::barcodes::mask_payload(&mut row.payload);
-            items.push(Item { row, can_decide, levels, next_approvers, assigned_to, why, why_message, stuck });
+            items.push(Item { row, can_decide, levels, next_approvers, assigned_to, why, why_message, stuck, admin_override });
         }
     }
     let total = items.len() as i64;
@@ -373,18 +380,42 @@ async fn ensure_can_decide(conn: &mut sqlx::PgConnection, ctx: &Ctx, a: &Approva
     }
 }
 
-fn decision(ctx: &Ctx, a: &ApprovalRow, verdict: &str, comments: &str, why: workflow::Why, bulk: Option<Uuid>) -> Value {
+/// Roadmap 205: how a decision used the Tenant Administrator approval override — their own request, a later level of a
+/// request they already decided, or a step assigned to someone else.
+#[derive(Clone, Copy, Default)]
+pub struct Override {
+    pub self_approved: bool,
+    pub repeated_level: bool,
+    pub assignment: bool,
+}
+impl Override {
+    fn any(&self) -> bool {
+        self.self_approved || self.repeated_level || self.assignment
+    }
+}
+
+async fn override_of(conn: &mut sqlx::PgConnection, ctx: &Ctx, a: &ApprovalRow, why: workflow::Why) -> AppResult<Override> {
+    Ok(Override {
+        self_approved: why == workflow::Why::SelfApproval,
+        repeated_level: a.decided_by().contains(&ctx.user_id),
+        assignment: workflow::overrides_assignment(conn, ctx.tenant_id, a.step(), a.branch_id, ctx.user_id).await?,
+    })
+}
+
+fn decision(ctx: &Ctx, a: &ApprovalRow, verdict: &str, comments: &str, o: Override, bulk: Option<Uuid>) -> Value {
     json!([{
         "level": a.level, "step_id": a.step().and_then(|s| s.id), "user_id": ctx.user_id, "user_name": ctx.name,
         "decision": verdict, "comments": comments, "at": Utc::now(),
-        "self_approved": why == workflow::Why::SelfApproval,
+        "self_approved": o.self_approved,
+        "repeated_level": o.repeated_level,
+        "assignment_override": o.assignment,
         "bulk_ref": bulk,
     }])
 }
 
 /// Roadmap 150: what the audit trail keeps for a decision — requester, approver and role, level, the other approvers
 /// of that level, self-approval, the session's and the request's branch, and the outcome.
-async fn decision_context(conn: &mut sqlx::PgConnection, ctx: &Ctx, a: &ApprovalRow, why: workflow::Why, others: &[Uuid], outcome: &str) -> AppResult<Value> {
+async fn decision_context(conn: &mut sqlx::PgConnection, ctx: &Ctx, a: &ApprovalRow, o: Override, comments: &str, others: &[Uuid], outcome: &str) -> AppResult<Value> {
     let role: Option<String> = sqlx::query_scalar("SELECT r.name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1")
         .bind(ctx.user_id)
         .fetch_optional(&mut *conn)
@@ -393,7 +424,13 @@ async fn decision_context(conn: &mut sqlx::PgConnection, ctx: &Ctx, a: &Approval
         "request": a.summary, "requester": a.requested_by_name, "approver": ctx.name, "approver_role": role,
         "level": a.level, "of": a.total(), "assigned_to": workflow::step_label(conn, a.step()).await?,
         "other_approvers": names(conn, others).await?,
-        "self_approved": why == workflow::Why::SelfApproval,
+        "self_approved": o.self_approved,
+        // Roadmap 205: the Tenant Administrator approval override, and the reason given for it.
+        "administrator_override": o.any(),
+        "repeated_level": o.repeated_level,
+        "assignment_override": o.assignment,
+        "override_reason": if o.any() { Some(if comments.trim().is_empty() { "No reason given".to_string() } else { comments.trim().to_string() }) } else { None },
+        "status_before": "pending",
         "session_branch": ctx.branch_id, "request_branch": a.branch_id, "outcome": outcome,
     }))
 }
@@ -451,6 +488,7 @@ pub async fn approve_one(state: &AppState, ctx: &Ctx, id: Uuid, comments: &str, 
     let a = load_pending(&mut tx, ctx, id).await?;
     ensure_same_level(&a, level, step_id, ctx.tz)?;
     let why = ensure_can_decide(&mut tx, ctx, &a).await?;
+    let ov = override_of(&mut tx, ctx, &a, why).await?;
     // The other people this level was assigned to (told it was handled; never asked again).
     let others: Vec<Uuid> = workflow::approvers_for(&mut tx, ctx.tenant_id, Some(&a.action), a.step(), a.branch_id, a.requested_by, &a.decided_by())
         .await?
@@ -469,12 +507,12 @@ pub async fn approve_one(state: &AppState, ctx: &Ctx, id: Uuid, comments: &str, 
     if let Some(next) = next {
         sqlx::query("UPDATE approvals SET level = $4, decisions = decisions || $2 WHERE id = $1 AND tenant_id = $3")
             .bind(id)
-            .bind(decision(ctx, &a, "approved", comments, why, bulk))
+            .bind(decision(ctx, &a, "approved", comments, ov, bulk))
             .bind(ctx.tenant_id)
             .bind(next)
             .execute(&mut *tx)
             .await?;
-        let mut detail = decision_context(&mut tx, ctx, &a, why, &others, &format!("passed to level {next} of {total}")).await?;
+        let mut detail = decision_context(&mut tx, ctx, &a, ov, comments, &others, &format!("passed to level {next} of {total}")).await?;
         detail["next"] = json!(next);
         detail["bulk_ref"] = json!(bulk);
         audit::record(
@@ -533,11 +571,11 @@ pub async fn approve_one(state: &AppState, ctx: &Ctx, id: Uuid, comments: &str, 
         .bind(id)
         .bind(ctx.user_id)
         .bind(comments)
-        .bind(decision(ctx, &a, "approved", comments, why, bulk))
+        .bind(decision(ctx, &a, "approved", comments, ov, bulk))
         .bind(ctx.tenant_id)
         .execute(&mut *tx)
         .await?;
-    let mut detail = decision_context(&mut tx, ctx, &a, why, &others, "approved and carried out").await?;
+    let mut detail = decision_context(&mut tx, ctx, &a, ov, comments, &others, "approved and carried out").await?;
     detail["bulk_ref"] = json!(bulk);
     audit::record(
         &mut tx,
@@ -574,6 +612,7 @@ pub async fn reject_one(state: &AppState, ctx: &Ctx, id: Uuid, comments: &str, l
     let a = load_pending(&mut tx, ctx, id).await?;
     ensure_same_level(&a, level, step_id, ctx.tz)?;
     let why = ensure_can_decide(&mut tx, ctx, &a).await?;
+    let ov = override_of(&mut tx, ctx, &a, why).await?;
     let others: Vec<Uuid> = workflow::approvers_for(&mut tx, ctx.tenant_id, Some(&a.action), a.step(), a.branch_id, a.requested_by, &a.decided_by())
         .await?
         .into_iter()
@@ -584,11 +623,11 @@ pub async fn reject_one(state: &AppState, ctx: &Ctx, id: Uuid, comments: &str, l
         .bind(id)
         .bind(ctx.user_id)
         .bind(comments)
-        .bind(decision(ctx, &a, "rejected", comments, why, bulk))
+        .bind(decision(ctx, &a, "rejected", comments, ov, bulk))
         .bind(ctx.tenant_id)
         .execute(&mut *tx)
         .await?;
-    let mut detail = decision_context(&mut tx, ctx, &a, why, &others, "rejected — nothing changed").await?;
+    let mut detail = decision_context(&mut tx, ctx, &a, ov, comments, &others, "rejected — nothing changed").await?;
     detail["bulk_ref"] = json!(bulk);
     audit::record(
         &mut tx,

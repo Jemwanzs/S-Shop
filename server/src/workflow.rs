@@ -108,10 +108,9 @@ impl Level {
     }
 }
 
-/// Roadmap 150: requests a Tenant Administrator may never approve themselves, whatever the business's policy —
-/// money leaving the business or owed to it (refunds, cancellations, credit write-offs and recalls, expenses,
-/// counter discounts).
-pub const PROTECTED_FROM_SELF_APPROVAL: &[&str] = &["expense", "credit.write_off", "credit.recall", "sale.return", "sale.cancel", "sale.discount"];
+// Roadmap 205: the Tenant Administrator approval override (`security.admin_self_approval`, Settings → Workflow engine)
+// covers every approval type — the list of actions roadmap 150 kept from self-approval (refunds, cancellations, credit
+// write-offs and recalls, expenses, counter discounts) was removed at the owner's request.
 
 /// When a rule applies. Empty lists mean “any”.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -347,8 +346,11 @@ pub async fn eligibility(
 }
 
 /// [`eligibility`] for a stored request's `action`: a verified Tenant Administrator (the business's system role with
-/// full access — never a role merely named so) may decide their own request when the business allows it
-/// (`security.admin_self_approval`) and the action is not protected. Without an action, makers never decide their own.
+/// full access — never a role merely named so, never another full-access role) may decide their own request, and a
+/// later level of a request they already decided, when the business allows it (`security.admin_self_approval`, the
+/// *Tenant Administrator approval override*, on by default) — roadmap 205, every approval type. Their effective
+/// permissions still apply (*Approve requests* switched off for the role → no decisions). Without an action, makers
+/// never decide their own.
 #[allow(clippy::too_many_arguments)]
 pub async fn eligibility_for(
     conn: &mut PgConnection,
@@ -360,9 +362,7 @@ pub async fn eligibility_for(
     approver: Uuid,
     decided_by: &[Uuid],
 ) -> AppResult<Why> {
-    if decided_by.contains(&approver) {
-        return Ok(Why::DecidedEarlierLevel);
-    }
+    let repeat = decided_by.contains(&approver);
     let row: Option<(Vec<String>, Uuid, bool, bool)> = sqlx::query_as(
         "SELECT ARRAY(SELECT p FROM unnest(effective_permissions(r.permissions, u.extra_permissions)) p
                       WHERE NOT ('approvals.approve' = ANY(r.excluded_permissions) AND p IN ('*', 'approvals.approve'))),
@@ -376,18 +376,16 @@ pub async fn eligibility_for(
     .await?;
     let own = requested_by == Some(approver);
     let Some((perms, role_id, all_branches, tenant_admin)) = row else {
-        return Ok(if own { Why::OwnRequest } else { Why::NotInBusiness });
+        return Ok(if repeat { Why::DecidedEarlierLevel } else if own { Why::OwnRequest } else { Why::NotInBusiness });
     };
-    if own {
-        let allowed = match action {
-            Some(a) if tenant_admin && !PROTECTED_FROM_SELF_APPROVAL.contains(&a) => {
-                self_approval_policy(conn, tenant_id).await?
-            }
-            _ => false,
-        };
-        if !allowed {
-            return Ok(Why::OwnRequest);
-        }
+    // Roadmap 205: the Tenant Administrator approval override (own requests, and a later level of a request they
+    // already decided), when the business allows it.
+    let override_ok = (own || repeat) && tenant_admin && action.is_some() && self_approval_policy(conn, tenant_id).await?;
+    if repeat && !override_ok {
+        return Ok(Why::DecidedEarlierLevel);
+    }
+    if own && !override_ok {
+        return Ok(Why::OwnRequest);
     }
     let yes = if own { Why::SelfApproval } else { Why::Eligible };
     if perms.iter().any(|p| p == "*") {
@@ -395,6 +393,15 @@ pub async fn eligibility_for(
     }
     let may_approve = perms.iter().any(|p| p == "approvals.approve");
     let Some(level) = step else { return Ok(if may_approve { yes } else { Why::NoPermission }) };
+    if designated(conn, level, branch_id, approver, role_id, all_branches, may_approve).await? {
+        return Ok(yes);
+    }
+    Ok(if level.any_of().iter().all(|a| a.approver_type == "branch_manager") && branch_id.is_none() { Why::NoPermission } else { Why::NotDesignated })
+}
+
+/// Whether a step names this person — as the user, through their role, or as the branch manager (or an all-branch
+/// approver for a branch-manager step). An Administrator step names nobody (full access decides it).
+async fn designated(conn: &mut PgConnection, level: &Level, branch_id: Option<Uuid>, approver: Uuid, role_id: Uuid, all_branches: bool, may_approve: bool) -> AppResult<bool> {
     let mut manager: Option<Option<Uuid>> = None;
     for a in level.any_of() {
         let ok = match a.approver_type.as_str() {
@@ -412,10 +419,29 @@ pub async fn eligibility_for(
             _ => false, // "admin" — full access only (handled above)
         };
         if ok {
-            return Ok(yes);
+            return Ok(true);
         }
     }
-    Ok(if level.any_of().iter().all(|a| a.approver_type == "branch_manager") && branch_id.is_none() { Why::NoPermission } else { Why::NotDesignated })
+    Ok(false)
+}
+
+/// Roadmap 205: a decision by someone the step does not name (full access deciding a step assigned to a role, a person
+/// or the branch manager) — recorded in the audit trail as an override of the approval assignment.
+pub async fn overrides_assignment(conn: &mut PgConnection, tenant_id: Uuid, step: Option<&Level>, branch_id: Option<Uuid>, approver: Uuid) -> AppResult<bool> {
+    let Some(level) = step else { return Ok(false) };
+    if level.any_of().iter().any(|a| a.approver_type == "admin") {
+        return Ok(false);
+    }
+    let row: Option<(Vec<String>, Uuid, bool)> = sqlx::query_as(
+        "SELECT effective_permissions(r.permissions, u.extra_permissions), r.id, u.all_branches FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1 AND u.tenant_id = $2",
+    )
+    .bind(approver)
+    .bind(tenant_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((perms, role_id, all_branches)) = row else { return Ok(false) };
+    let may_approve = perms.iter().any(|p| p == "approvals.approve" || p == "*");
+    Ok(!designated(conn, level, branch_id, approver, role_id, all_branches, may_approve).await?)
 }
 
 /// The business's Tenant Administrator self-approval policy, read from its one setting (never by parsing the whole
@@ -614,16 +640,6 @@ mod tests {
         let mut levels = vec![changed];
         inherit_ids(&mut levels, &[old]);
         assert_eq!(levels[0].id, None, "a different set of approvers is a new step");
-    }
-
-    #[test]
-    fn money_actions_are_never_self_approved() {
-        for a in ["expense", "credit.write_off", "sale.return", "sale.cancel", "credit.recall", "sale.discount"] {
-            assert!(PROTECTED_FROM_SELF_APPROVAL.contains(&a));
-        }
-        for a in ["product.deactivate", "stock.adjust", "stock.add"] {
-            assert!(!PROTECTED_FROM_SELF_APPROVAL.contains(&a));
-        }
     }
 
     fn step(n: u128, kind: &str) -> Level {

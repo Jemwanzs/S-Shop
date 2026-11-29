@@ -23,8 +23,8 @@ level ends the request.
   the business's local time and never go to the requester; in bulk, next-level approvers get one notice per person.
   The list of possible approvers is found among plausible people only (full access, the step's roles and people,
   the branch manager, *Approve requests* holders), each still fully checked.
-- A requester can **never** approve their own request — **except a Tenant Administrator under the self-approval
-  policy** (below) — and **nobody approves two levels** of the same request.
+- A requester can **never** approve their own request and **nobody approves two levels** of the same request —
+  **except the Tenant Administrator under the approval override** (below).
 - An Administrator may decide at any level. *Administrator* means a person whose **effective** permissions include full
   access (`*`); a *role* step means people with that role; *branch manager* means the request branch's manager (or,
   for people at all branches, anyone holding *Approve requests*). The engine reads **effective** permissions (the role's
@@ -95,19 +95,42 @@ has each request's own entry plus one `approvals / bulk_approve` or `bulk_reject
 session branch). Notifications go once per person: requesters (*3 of your requests were decided by …*), the other
 approvers of the decided levels (*… no action needed*), and the next level's approvers.
 
-### Tenant Administrator self-approval (roadmap 150)
+### Tenant Administrator self-approval (roadmap 150) — the approval override (roadmap 205)
 
-Settings → Workflow engine → **Allow Tenant Administrator self-approval** — **on** unless the business switches it off
-for strict separation of duties. While on, a **Tenant Administrator** may approve their own request when they are among
-its approvers (administrators may decide any level):
+Settings → Workflow engine → **Allow Tenant Administrator Approval Override** (the same setting as roadmap 150's
+self-approval switch, `security.admin_self_approval`) — **on** unless the business switches it off for strict separation
+of duties. While on, the **Tenant Administrator** may, for **every approval type** (sale cancellations, edits, returns
+and refunds, credit write-offs and recalls, discounts, stock receiving, stock takes and write-offs, transfers, product
+creation, changes and deactivation, prices, expenses, website publication and any future workflow):
+
+- approve or reject **their own requests**;
+- decide a step **assigned to someone else** (a role, a person or the branch manager) — an *assignment override*;
+- decide a **later level** of a request they already decided — the configured order is kept: each level is still
+  decided in turn, by pressing Approve at that level;
+- decide one request or many (bulk), always with a **reason** (asked for on screen; recorded as *No reason given* when
+  an API call sends none).
+
+It applies at once to requests already waiting — nothing is resubmitted or approved automatically. Their effective
+permissions still apply: with *Approve requests* switched off for the Tenant Administrator role (roadmap 199) they decide
+nothing. Financial validations, closed periods, stock and barcode checks, duplicate-decision protection (first decision
+wins) and tenant isolation all still apply. Off: standard maker-checker and approval assignments.
+
+**Roadmap 205 root cause:** roadmap 150 kept six money actions (refunds, sale cancellations, credit write-offs and
+recalls, expenses, counter discounts) from self-approval whatever the setting, so a Tenant Administrator's own sale
+cancellation showed *Nobody can approve this request yet*. At the owner's request the exception was removed and the
+override now also covers later levels and assigned steps. Each decision records `self_approved`, `repeated_level` and
+`assignment_override`; the audit entry adds `administrator_override`, `override_reason`, `status_before`, requester,
+approver and role, level, request and session branch, and the outcome (the resulting stock, money or record changes
+are audited by the module as usual). The Approvals card says *Your own request — as Tenant Administrator you may
+approve it* (or *You decided an earlier level…*).
+
+Who qualifies, and how it is recorded:
 
 - only the verified Tenant Administrator role — the business's system role, the only role with full access, whose name
   and permissions cannot be edited. A role merely named *Administrator* never qualifies, and full access cannot be
   given to any other role;
 - only by pressing **Approve** — submitting never approves anything;
 - recorded on the decision and in the audit trail as *self-approved (Tenant Administrator)*;
-- **never** for money leaving or owed to the business: refunds (sale returns), sale cancellations, credit write-offs
-  and recalls, expenses and counter discounts — these always need a second person;
 - other people never approve their own requests, whatever their role.
 
 Only a Tenant Administrator, fully signed in, changes the policy (audited `approval_policy`, before / after).

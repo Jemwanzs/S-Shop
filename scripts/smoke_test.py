@@ -4807,15 +4807,15 @@ w150 = call("POST", f"/products/{p148}/status", {"is_active": False}, **DA)["app
 r = call("POST", f"/approvals/{w150}/approve", {"comments": "self", "level": 1}, **DA, expect=403)
 check("policy off: the Tenant Administrator cannot approve their own request", "made this request" in r["error"]["message"], r)
 call("POST", f"/approvals/{w150}/withdraw", {}, **DA)
-# Money actions are never self-approved.
+# Roadmap 205: money actions too (the roadmap 150 exception was removed at the owner's request).
 call("PUT", "/settings/approval-policy", {"admin_self_approval": True}, **DA)
 call("PUT", "/settings/workflows/expense", {"enabled": True, "levels": [{"approver_type": "admin"}], "min_amount": None, "conditions": {}}, **DA)
 cat150 = call("GET", "/expense-categories", **DA)[0]["id"]
 e150 = call("POST", "/expenses", {"category_id": cat150, "amount": 1500, "description": "Self-approval check"}, **DA)
 eid = e150.get("approval_id")
-r = call("POST", f"/approvals/{eid}/approve", {"comments": "self", "level": 1}, **DA, expect=403)
-check("an expense is never self-approved, even with the policy on", "made this request" in r["error"]["message"], r)
-call("POST", f"/approvals/{eid}/withdraw", {}, **DA)
+call("POST", f"/approvals/{eid}/approve", {"comments": "Paid by the owner", "level": 1}, **DA)
+check("roadmap 205: an expense is self-approved by the Tenant Administrator with the policy on",
+      next(x for x in call("GET", "/approvals?status=approved", **DA)["items"] if x["id"] == eid)["decisions"][-1].get("self_approved") is True)
 call("PUT", "/settings/workflows/expense", {"enabled": False, "levels": [{"approver_type": "admin"}], "min_amount": None, "conditions": {}}, **DA)
 call("PUT", "/settings/workflows/product.deactivate", {"enabled": False, "levels": [{"approver_type": "admin"}], "min_amount": None}, **DA)
 
@@ -6754,6 +6754,75 @@ check("a line limit can be chosen and reaches every screen (the signed-in profil
 call("PUT", "/settings", {**_s204, "product": {**_s204["product"], "name_lines": "9"}}, expect=400)
 check("only automatic or one to three lines", True)
 call("PUT", "/settings", {**_s204, "product": {**_s204["product"], "name_lines": "auto"}})
+
+step("Roadmap 205: Tenant Administrator approval override — every approval type, own requests, later levels")
+call("PUT", "/settings/approval-policy", {"admin_self_approval": True})
+call("PUT", "/settings/workflows/sale.cancel", {"enabled": True, "levels": [{"approver_type": "admin"}], "min_amount": None, "conditions": {}})
+p205 = call("POST", "/products", {"name": f"Override205 {suffix}", "marked_price": 22000})["result"]["id"]
+call("POST", "/stock/receive", {"product_id": p205, "quantity": 10})
+def sale205(price=22000):
+    return call("POST", "/sales", {"items": [{"product_id": p205, "quantity": 1, "unit_price": price}], "payment": {"method": "cash"}, "client_ref": str(uuid.uuid4())})["sale"]
+def find205(aid, status="pending"):
+    return next(x for x in call("GET", f"/approvals?status={status}&limit=100")["items"] if x["id"] == aid)
+# A request raised while the override was off becomes actionable as soon as it is on (no resubmission).
+call("PUT", "/settings/approval-policy", {"admin_self_approval": False})
+s1 = sale205()
+c1 = call("POST", f"/sales/{s1['id']}/cancel", {"reason": "Customer returned product"})
+it = find205(c1["approval_id"])
+check("policy off: the Tenant Administrator's own cancellation follows maker-checker", not it["can_decide"] and it["why"] == "own_request" and it["admin_override"] is None, it)
+call("POST", f"/approvals/{c1['approval_id']}/approve", {"comments": "self"}, expect=403)
+call("PUT", "/settings/approval-policy", {"admin_self_approval": True})
+it = find205(c1["approval_id"])
+check("policy on: the same pending cancellation becomes actionable at once — no 'Nobody can approve' warning",
+      it["can_decide"] and it["stuck"] is None and it["why"] is None and it["admin_override"] == "own_request" and it["next_approvers"], it)
+stock_before = next(l_["on_hand"] for l_ in call("GET", f"/products/{p205}")["stock_by_branch"] if l_["branch_id"] == BRANCH)
+call("POST", f"/approvals/{c1['approval_id']}/approve", {"comments": "Customer brought it back, checked"})
+sale1 = call("GET", f"/sales/{s1['id']}")["sale"]
+check("approved by the Tenant Administrator: the sale is cancelled and the stock returned once", sale1["status"] == "cancelled"
+      and next(l_["on_hand"] for l_ in call("GET", f"/products/{p205}")["stock_by_branch"] if l_["branch_id"] == BRANCH) == stock_before + 1)
+call("POST", f"/approvals/{c1['approval_id']}/approve", {"comments": "again"}, expect=422)
+check("…and never twice", True)
+au205 = next(a_ for a_ in call("GET", "/audit?period=today&module=approvals&limit=100")["items"] if a_.get("approval_id") == c1["approval_id"] or (a_.get("after") or {}).get("request", "").startswith(f"Cancel sale {s1['receipt_no']}"))
+check("audited: requester, approver, self-approval, override and its reason, status before and outcome",
+      au205["after"]["self_approved"] is True and au205["after"]["administrator_override"] is True and au205["after"]["override_reason"] == "Customer brought it back, checked"
+      and au205["after"]["status_before"] == "pending" and au205["after"]["requester"] and au205["after"]["approver"], au205["after"])
+# Bulk: two of the Tenant Administrator's own cancellations at once.
+c2 = call("POST", f"/sales/{sale205(45000)['id']}/cancel", {"reason": "Returned by customer"})
+c3 = call("POST", f"/sales/{sale205()['id']}/cancel", {"reason": "Returned by customer"})
+r = call("POST", "/approvals/bulk", {"ids": [c2["approval_id"], c3["approval_id"]], "decision": "approve", "comment": "Both returned and checked"})
+check("bulk: the Tenant Administrator approves their own requests together", r["summary"]["approved"] == 2, r["summary"])
+# Their own rejection works too.
+c4 = call("POST", f"/sales/{sale205()['id']}/cancel", {"reason": "Mistake"})
+call("POST", f"/approvals/{c4['approval_id']}/reject", {"comments": "Raised by mistake"})
+check("the Tenant Administrator rejects their own request", find205(c4["approval_id"], "rejected")["status"] == "rejected")
+# Ordinary approvers remain under maker-checker.
+ap205 = call("POST", "/roles", {"name": f"Approver205 {suffix}", "description": "", "permissions": ["sales.view", "sales.create", "sales.cancel", "approvals.approve", "approvals.view_own", "scope.sales.all"]})["id"]
+AP205 = make_user("approver205", ap205)
+s5 = call("POST", "/sales", {"items": [{"product_id": p205, "quantity": 1, "unit_price": 22000}], "payment": {"method": "cash"}, "client_ref": str(uuid.uuid4())}, token=AP205)["sale"]
+c5 = call("POST", f"/sales/{s5['id']}/cancel", {"reason": "Wrong item"}, token=AP205)
+it = next(x for x in call("GET", "/approvals?status=pending", token=AP205)["items"] if x["id"] == c5["approval_id"])
+check("an ordinary approver never approves their own request", not it["can_decide"] and it["why"] == "own_request", it)
+call("POST", f"/approvals/{c5['approval_id']}/approve", {"comments": "self"}, token=AP205, expect=403)
+check("the Tenant Administrator approves another person's request", call("POST", f"/approvals/{c5['approval_id']}/approve", {"comments": "ok"}).get("status") == "approved")
+# Multi-level: the configured order is kept; the Tenant Administrator may decide each level in turn.
+call("PUT", "/settings/workflows/sale.cancel", {"enabled": True, "levels": [{"approver_type": "role", "approver_role_id": ap205}, {"approver_type": "admin"}], "min_amount": None, "conditions": {}})
+c6 = call("POST", f"/sales/{sale205()['id']}/cancel", {"reason": "Two levels"})
+it = find205(c6["approval_id"])
+check("level 1 assigned to another role: the Tenant Administrator may override the assignment", it["can_decide"] and it["level"] == 1, it)
+r = call("POST", f"/approvals/{c6['approval_id']}/approve", {"comments": "Level 1 override", "level": 1})
+check("…it passes to level 2 only (sequence kept)", r.get("status") == "pending" and r.get("level") == 2, r)
+it = find205(c6["approval_id"])
+check("…and the same Tenant Administrator may decide level 2", it["can_decide"] and it["admin_override"] == "own_request", it)
+call("POST", f"/approvals/{c6['approval_id']}/approve", {"comments": "Level 2", "level": 2})
+d6 = find205(c6["approval_id"], "approved")["decisions"]
+check("decisions record the assignment override and the repeated level", d6[0].get("assignment_override") is True and d6[1].get("repeated_level") is True, d6)
+# An ordinary approver still cannot decide two levels.
+c7 = call("POST", f"/sales/{sale205()['id']}/cancel", {"reason": "Ordinary approver"})
+call("POST", f"/approvals/{c7['approval_id']}/approve", {"comments": "level 1", "level": 1}, token=AP205)
+call("POST", f"/approvals/{c7['approval_id']}/approve", {"comments": "level 2", "level": 2}, token=AP205, expect=403)
+check("an ordinary approver never decides two levels", True)
+call("POST", f"/approvals/{c7['approval_id']}/reject", {"comments": "clean-up", "level": 2})
+call("PUT", "/settings/workflows/sale.cancel", {"enabled": False, "levels": [{"approver_type": "admin"}], "min_amount": None, "conditions": {}})
 
 step("Roadmap 47: duplicate submissions refused by the server")
 dup_body = {"name": f"Dup {suffix}"}

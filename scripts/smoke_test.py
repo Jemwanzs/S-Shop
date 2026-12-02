@@ -6852,7 +6852,7 @@ def sell206(lines, expect=200, token=None, method="cash"):
     return call("POST", "/sales", {"items": [{"product_id": pa, "quantity": q_, "unit_price": 1000, "barcode": c_, "scan_source": "scanner"} for c_, q_ in lines],
                                    "payment": {"method": method}, "client_ref": str(uuid.uuid4())}, token=token, expect=expect)
 r = sell206([(c002, 3)], expect=422)
-check("three units under Barcode 002 (two available) are refused with the barcode message", r["error"]["title"] == SHORT206 and "different barcodes" in r["error"]["message"], r)
+check("three units under Barcode 002 (two available) are refused with the barcode message", r["error"]["title"] == SHORT206 and "Only 2 units are available under this barcode" in r["error"]["message"], r)
 s206 = sell206([(c002, 2)])
 r = sell206([(c002, 1)], expect=422)
 check("a third scan of Barcode 002 is refused…", r["error"]["title"] == SHORT206, r)
@@ -6903,11 +6903,13 @@ call("POST", "/stock/receive", {"product_id": pa, "quantity": 3})
 check("stock without a barcode is unassigned", here206()["unassigned"] == 3)
 sell206([(c001, 2)])
 check("a scanned barcode with no units of its own sells unassigned units (never another barcode's)", here206()["unassigned"] == 1 and bars206()[c001] == 0, (here206(), bars206()))
-# A stock take per barcode sets each barcode and leaves the rest unassigned.
+# Roadmap 207: a stock take per barcode accounts for every unit (a partial one is refused), then sets each barcode.
 total_now = here206()["on_hand"]
-call("POST", "/stock/count", {"lines": [{"product_id": pa, "counted": total_now, "scanned": True, "barcode_counts": {c001: 1}}], "reason": "Barcode stock take"})
+r = call("POST", "/stock/count", {"lines": [{"product_id": pa, "counted": total_now, "scanned": True, "barcode_counts": {c001: 1}}], "reason": "Barcode stock take"}, expect=422)
+check("a count that leaves units under no barcode is refused (roadmap 207)", "counted by barcode" in r["error"]["message"], r)
+call("POST", "/stock/count", {"lines": [{"product_id": pa, "counted": total_now, "scanned": True, "barcode_counts": {c001: 1, c003: total_now - 1}}], "reason": "Barcode stock take"})
 check("counting per barcode re-assigns units without changing the total", here206()["on_hand"] == total_now and bars206()[c001] == 1
-      and bars206()[c002] == 0 and bars206()[c003] == 0 and here206()["unassigned"] == total_now - 1, (here206(), bars206()))
+      and bars206()[c002] == 0 and bars206()[c003] == total_now - 1 and here206()["unassigned"] == 0, (here206(), bars206()))
 # A write-off under a named barcode.
 call("POST", "/stock/adjustments", {"product_id": pa, "kind": "damage", "quantity": 1, "barcode": c001, "reason": "Broken bottle"})
 check("a write-off under a barcode takes that barcode's unit", bars206()[c001] == 0)
@@ -6929,6 +6931,83 @@ un206 = here206()["unassigned"]
 call("DELETE", f"/products/{pa}/barcodes/{c002}")
 check("a removed barcode's units become unassigned; the product's stock is unchanged", bars206().get(c002, 0) == 0
       and here206()["on_hand"] == total206 and here206()["unassigned"] == un206 + held002, (here206(), bars206()))
+rec206 = call("GET", "/stock/barcode-reconciliation")
+check("reconciliation: a counted product holding units under no barcode is listed with a recount action",
+      any(x_["product_id"] == pa and x_["unassigned"] == held002 and "Count" in x_["action"] for x_ in rec206["positions"]), rec206["positions"][:3])
+
+step("Roadmap 207: strict barcode stock — the reported case (3 units under 6161106400836, 9 in stock)")
+A7, B7, C7 = f"6161106400836{suffix}", f"6161106400843{suffix}", f"6161106400850{suffix}"
+p7 = call("POST", "/products", {"name": f"Aventus Creed For Her 75Ml {suffix}", "marked_price": 49500, "barcode": A7})["result"]["id"]
+for c_ in (B7, C7):
+    call("POST", f"/products/{p7}/barcodes", {"barcode": c_})
+call("POST", "/stock/receive", {"product_id": p7, "quantity": 9})
+def bars7(branch=None):
+    d_ = call("GET", f"/stock/barcodes/{p7}")
+    return {r_["barcode"]: r_["available"] for r_ in d_["barcodes"] if r_["branch_id"] == (branch or BRANCH)}
+def sell7(lines, expect=200, method="cash"):
+    return call("POST", "/sales", {"items": [dict({"product_id": p7, "quantity": q_, "unit_price": 49500}, **({"barcode": c_, "scan_source": src_} if c_ else {}))
+                                             for c_, q_, src_ in lines], "payment": {"method": method}, "client_ref": str(uuid.uuid4())}, expect=expect)
+look7 = call("GET", f"/products/lookup?code={A7}&for_sale=true")["barcode_stock"]
+check("never counted by barcode: the 9 unassigned units still sell under any barcode (roadmap 206 behaviour kept)", look7["available"] == 9 and not look7["counted"], look7)
+r = call("POST", "/stock/count", {"lines": [{"product_id": p7, "counted": 9, "scanned": True, "barcode_counts": {A7: 3}}], "reason": "Stock take"}, expect=422)
+check("root cause closed: 3 scanned under A with a typed total of 9 (6 left under no barcode) is refused", "3 of 9" in r["error"]["message"], r)
+call("POST", "/stock/count", {"lines": [{"product_id": p7, "counted": 9, "scanned": True, "barcode_counts": {A7: 3, B7: 4, C7: 2}}], "reason": "Stock take by barcode"})
+check("stock take by barcode: A 3, B 4, C 2 (total 9)", bars7() == {A7: 3, B7: 4, C7: 2}, bars7())
+look7 = call("GET", f"/products/lookup?code={A7}&for_sale=true")["barcode_stock"]
+check("lookup returns the barcode's own balance (3), not the product's (9)", look7["available"] == 3 and look7["counted"], look7)
+check("the till's product list marks it counted by barcode", next(x_ for x_ in call("GET", f"/pos/products?q=Aventus Creed For Her 75Ml {suffix}") if x_["id"] == p7)["barcode_counted"])
+chk7 = call("POST", "/sales/check-barcode", {"product_id": p7, "barcode": A7})
+check("the item sheet's scan check returns the barcode's cap", chk7["barcode_stock"]["available"] == 3, chk7)
+r = sell7([(A7, 9, "scanner")], expect=422)
+check("a request for 9 units under A is rejected with the exact message", r["error"]["message"].startswith("Only 3 units are available under this barcode in the selected branch. Additional units may be available under other barcodes."), r)
+r = sell7([(A7, 4, None)], expect=422)
+check("leaving out how the barcode was scanned does not widen it (4 refused)", r["error"]["title"] == SHORT206, r)
+r = sell7([(A7, 2, "scanner"), (A7, 2, "camera")], expect=422)
+check("split over two lines of the same barcode (2 + 2) is refused", r["error"]["title"] == SHORT206, r)
+r = sell7([(None, 1, None)], expect=422)
+check("a sale without a barcode is refused for a product counted by barcode", r["error"]["title"] == "Scan the barcode", r)
+s7 = sell7([(A7, 3, "manual")])
+check("three units under A sell; B and C untouched", bars7() == {A7: 0, B7: 4, C7: 2}, bars7())
+r = sell7([(A7, 1, "scanner")], expect=422)
+check("the fourth unit under A is refused (Only 0 units)", r["error"]["message"].startswith("Only 0 units are available under this barcode"), r)
+call("POST", f"/sales/{s7['sale']['id']}/cancel", {"reason": "Wrong quantity"})
+check("cancelling restores the three units to A", bars7() == {A7: 3, B7: 4, C7: 2}, bars7())
+# Concurrent sales of the same barcode cannot oversell it.
+def race7(_):
+    try:
+        return sell7([(A7, 2, "scanner")])
+    except AssertionError as e:
+        return {"error": str(e)}
+with _cf.ThreadPoolExecutor(2) as ex:
+    races7 = list(ex.map(race7, range(2)))
+check("two simultaneous 2-unit sales under A (3 held): exactly one succeeds", sum(1 for x_ in races7 if "sale" in x_) == 1 and bars7()[A7] == 1, (bars7(), [str(x_)[:60] for x_ in races7]))
+# An approved sale edit adding a unit takes it from the line's barcode.
+se7 = sell7([(B7, 1, "scanner")])["sale"]["id"]
+ed7 = call("GET", f"/sales/{se7}/edit")
+prop7 = {"sale_date": ed7["sale_date"], "sale_time": ed7["sale_time"], "branch_id": ed7["branch_id"], "customer_id": None, "owner_id": ed7["owner_id"],
+         "notes": ed7["notes"], "due_date": None,
+         "lines": [{"sale_item_id": l_["sale_item_id"], "product_id": l_["product_id"], "quantity": 2, "unit_price": l_["unit_price"]} for l_ in ed7["lines"]],
+         "payments": [({"key": g_["key"]} if g_["locked"] else {}) | {"method": g_["method"], "amount": 99000, "reference": g_["reference"]} for g_ in ed7["payments"]]}
+sub7 = call("POST", f"/sales/{se7}/edit", {"proposal": prop7, "reason": "Customer took two", "revision": ed7["revision"]})
+if sub7.get("approval_id"):
+    call("POST", f"/approvals/{sub7['approval_id']}/approve", {"comments": "ok"})
+check("approved sale edit: the added unit comes off B (4 → 2), A and C untouched", bars7() == {A7: 1, B7: 2, C7: 2}, bars7())
+# Stock takes and receipts keep every unit under a barcode.
+r = call("POST", "/stock/count", {"lines": [{"product_id": p7, "counted": 4, "scanned": False}], "reason": "Typed count"}, expect=422)
+check("a counted product cannot be recounted by typing a total", r["error"]["title"] == "Count by barcode", r)
+r = call("POST", "/stock/receive", {"product_id": p7, "quantity": 2}, expect=422)
+check("receiving it without a barcode is refused (the units would belong to no barcode)", r["error"]["title"] == "Scan the barcode", r)
+call("POST", "/stock/receive", {"product_id": p7, "quantity": 2, "barcodes": [C7]})
+check("received under C: C 2 → 4", bars7()[C7] == 4, bars7())
+# Branch isolation: the other branch has none of these barcode units.
+try:
+    look7b = (call("GET", f"/products/lookup?code={A7}&for_sale=true&branch_id={b2}").get("barcode_stock") or {}).get("available", 0)
+except AssertionError as e:
+    look7b = 0 if "Out of stock" in str(e) else str(e)
+check("another branch never sells this branch's barcode units", look7b == 0, look7b)
+rec7 = call("GET", "/stock/barcode-reconciliation")
+check("reconciliation: no sale exceeded A's counted stock", not any(x_["product_id"] == p7 for x_ in rec7["sales"]), [x_ for x_ in rec7["sales"] if x_["product_id"] == p7])
+check("reconciliation lists sales that drew on unassigned stock before a count, with an action", all("action" in x_ and x_["excess"] > 0 for x_ in rec7["sales"]))
 call("PUT", "/settings", {**call("GET", "/settings")["settings"], "sales": _s206["sales"], "stock": _s206["stock"]})
 
 step("Roadmap 47: duplicate submissions refused by the server")

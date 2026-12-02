@@ -239,6 +239,8 @@ export interface PosProduct {
   on_hand: number;
   reserved: number;
   available: number;
+  /** Roadmap 207: counted by barcode at this branch — each unit sold is scanned under its own barcode. */
+  barcode_counted?: boolean;
   primary_photo_id: Id | null;
   photo_count: number;
   /** Roadmap 110: sales performance rank at this branch (1 = top) and its score. */

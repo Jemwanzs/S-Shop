@@ -1,6 +1,6 @@
 # Architecture
 
-*Checked against the code on 2026-11-04 (migrations 0001–0064). Update this page when a component, table, integration
+*Checked against the code on 2026-11-04 (migrations 0001–0065). Update this page when a component, table, integration
 or security rule changes.*
 
 ## Overview
@@ -112,6 +112,11 @@ unassigned units — never another barcode's (`Insufficient stock for this barco
 unassigned units first, then the barcodes holding most. `stock_barcode_allocations` remembers which barcodes left for a
 sale line or a transfer, so reversals (`inventory::take_back`: cancellations, returns, approved sale edits, transfer
 receipts) put the units back under the same barcodes. `inventory::set_counts` applies a stock take counted per barcode.
+**Roadmap 207:** `set_counts` also stamps `stock_levels.barcode_counted_at`; from then on (`inventory::barcode_counted`)
+`spread` lets a barcode remove only its own units (`barcode_short`), refuses a `sale` movement without a barcode
+(`BARCODE_NEEDED`), stock takes must assign every unit and receipts must name the barcode. Never-counted products keep the
+206 rule (own + unassigned). `GET /stock/barcode-reconciliation` reports sales that exceeded a barcode and counted
+products with unassigned units (read-only).
 Individually tracked items (`stock_items`) are unchanged.
 
 Movement kinds: `opening, received, sale, order_completion, transfer_out, transfer_in, customer_return, sale_reversal,

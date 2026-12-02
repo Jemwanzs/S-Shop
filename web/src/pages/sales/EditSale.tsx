@@ -165,7 +165,8 @@ export default function EditSale() {
   }
 
   const add = (p: PosProduct) => {
-    if (p.track_items) return setScanFor(p);
+    // Roadmap 207: tracked items, and products counted by barcode at this branch, are added by scanning.
+    if (p.track_items || p.barcode_counted) return setScanFor(p);
     setLines((ls) => {
       const found = ls.find((l) => l.product_id === p.id && !l.tracked);
       if (found) return ls.map((l) => (l === found ? { ...l, quantity: l.quantity + 1 } : l));
@@ -323,9 +324,15 @@ export default function EditSale() {
         context="sale"
         onDetected={async (barcode, source) => {
           if (!scanFor) return;
-          if (lines.some((l) => l.barcode === barcode)) return { tone: "error", title: t("Already in this sale") };
+          if (scanFor.track_items && lines.some((l) => l.barcode === barcode)) return { tone: "error", title: t("Already in this sale") };
           await api("/sales/check-barcode", { body: { product_id: scanFor.id, barcode, branch_id: branch } });
-          setLines((ls) => [...ls, { key: key(), sale_item_id: null, product_id: scanFor.id, name: scanFor.name, quantity: 1, unit_price: String(toNum(scanFor.marked_price ?? 0)), marked_price: scanFor.marked_price, tracked: true, barcode, scan_source: source }]);
+          const tracked = scanFor.track_items;
+          setLines((ls) => {
+            // Roadmap 207: another unit under a barcode already on a new line of this correction.
+            const same = !tracked && ls.find((l) => !l.sale_item_id && !l.tracked && l.product_id === scanFor.id && l.barcode === barcode);
+            if (same) return ls.map((l) => (l === same ? { ...l, quantity: l.quantity + 1 } : l));
+            return [...ls, { key: key(), sale_item_id: null, product_id: scanFor.id, name: scanFor.name, quantity: 1, unit_price: String(toNum(scanFor.marked_price ?? 0)), marked_price: scanFor.marked_price, tracked, barcode, scan_source: source }];
+          });
           setSearch("");
           setScanFor(null);
         }}

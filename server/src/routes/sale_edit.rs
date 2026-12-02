@@ -358,8 +358,11 @@ struct Plan {
     method: String,
     changes: Vec<Value>,
     implications: Value,
-    stock: Vec<(Uuid, Uuid, Option<Uuid>, i32, Option<Decimal>, Decimal, Option<NaiveDate>)>,
+    stock: Vec<StockChange>,
 }
+
+/// (branch, product, item, quantity (+ back / − out), cost, price, dated, shared barcode of units going out — roadmap 207)
+type StockChange = (Uuid, Uuid, Option<Uuid>, i32, Option<Decimal>, Decimal, Option<NaiveDate>, Option<String>);
 
 fn money(cur: &str, d: Decimal) -> String {
     let d = round2(d);
@@ -542,6 +545,18 @@ async fn plan(conn: &mut PgConnection, ctx: &Ctx, s: &TenantSettings, cur: &Curr
                 return Err(refused("Already in this sale", "That item is already on this sale."));
             }
             seen_items.push(item);
+        }
+        // Roadmap 207: a product line added on the correction under one of its shared barcodes sells that barcode's units.
+        if !tracked && kept.is_none() {
+            if let Some(code) = l.barcode.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                if super::catalog::is_product_barcode(conn, ctx.tenant_id, l.product_id, code).await? {
+                    barcode = Some(code.to_string());
+                    scan_source = match l.scan_source.as_deref() {
+                        Some(src @ ("scanner" | "camera" | "manual")) => Some(src.to_string()),
+                        _ => None,
+                    };
+                }
+            }
         }
         let line_total = round2(l.unit_price * Decimal::from(l.quantity));
         lines.push(NewLine {
@@ -778,40 +793,50 @@ async fn plan(conn: &mut PgConnection, ctx: &Ctx, s: &TenantSettings, cur: &Curr
     if whole && !p.restock {
         return Err(rule("A branch or date change returns the sale's items to stock at the original branch — keep “Return removed items to stock” on"));
     }
-    // (branch, product, item, quantity (+ back / − out), cost, price, dated)
-    let mut stock: Vec<(Uuid, Uuid, Option<Uuid>, i32, Option<Decimal>, Decimal, Option<NaiveDate>)> = Vec::new();
+    // Roadmap 207: the shared barcode each untracked line's units are sold under (a line's barcode that is still one of the
+    // product's barcodes).
+    let mut shared: BTreeMap<(Uuid, String), bool> = BTreeMap::new();
+    for (product, code) in lines.iter().filter(|n| n.stock_item_id.is_none()).filter_map(|n| n.barcode.clone().map(|c| (n.product_id, c))) {
+        if let std::collections::btree_map::Entry::Vacant(e) = shared.entry((product, code.clone())) {
+            e.insert(super::catalog::is_product_barcode(conn, ctx.tenant_id, product, &code).await?);
+        }
+    }
+    let code_of = |product: Uuid, code: &Option<String>| code.clone().filter(|c| shared.get(&(product, c.clone())).copied().unwrap_or(false));
+    let mut stock: Vec<StockChange> = Vec::new();
     if whole {
         for c in &cur.lines {
-            stock.push((cur.branch_id, c.product_id, c.stock_item_id, c.quantity, c.unit_cost, c.unit_price, day_of(cur.date)));
+            stock.push((cur.branch_id, c.product_id, c.stock_item_id, c.quantity, c.unit_cost, c.unit_price, day_of(cur.date), None));
         }
         for n in &lines {
-            stock.push((p.branch_id, n.product_id, n.stock_item_id, -n.quantity, n.unit_cost, n.unit_price, day_of(p.sale_date)));
+            let code = if n.stock_item_id.is_none() { code_of(n.product_id, &n.barcode) } else { None };
+            stock.push((p.branch_id, n.product_id, n.stock_item_id, -n.quantity, n.unit_cost, n.unit_price, day_of(p.sale_date), code));
         }
     } else {
         // Tracked items by item; other products by product.
         for c in cur.lines.iter().filter(|c| c.stock_item_id.is_some()) {
             if !lines.iter().any(|n| n.stock_item_id == c.stock_item_id) {
-                stock.push((cur.branch_id, c.product_id, c.stock_item_id, 1, c.unit_cost, c.unit_price, day_of(cur.date)));
+                stock.push((cur.branch_id, c.product_id, c.stock_item_id, 1, c.unit_cost, c.unit_price, day_of(cur.date), None));
             }
         }
         for n in lines.iter().filter(|n| n.stock_item_id.is_some()) {
             if !cur.lines.iter().any(|c| c.stock_item_id == n.stock_item_id) {
-                stock.push((p.branch_id, n.product_id, n.stock_item_id, -1, n.unit_cost, n.unit_price, day_of(p.sale_date)));
+                stock.push((p.branch_id, n.product_id, n.stock_item_id, -1, n.unit_cost, n.unit_price, day_of(p.sale_date), None));
             }
         }
-        let mut by_product: BTreeMap<Uuid, (i32, Option<Decimal>, Decimal)> = BTreeMap::new();
+        // Roadmap 207: by product and shared barcode, so units added to the sale go out under the barcode of their line.
+        let mut by_product: BTreeMap<(Uuid, Option<String>), (i32, Option<Decimal>, Decimal)> = BTreeMap::new();
         for c in cur.lines.iter().filter(|c| c.stock_item_id.is_none()) {
-            let e = by_product.entry(c.product_id).or_insert((0, c.unit_cost, c.unit_price));
+            let e = by_product.entry((c.product_id, code_of(c.product_id, &c.barcode))).or_insert((0, c.unit_cost, c.unit_price));
             e.0 += c.quantity;
         }
         for n in lines.iter().filter(|n| n.stock_item_id.is_none()) {
-            let e = by_product.entry(n.product_id).or_insert((0, n.unit_cost, n.unit_price));
+            let e = by_product.entry((n.product_id, code_of(n.product_id, &n.barcode))).or_insert((0, n.unit_cost, n.unit_price));
             e.0 -= n.quantity;
             e.2 = n.unit_price;
         }
-        for (product, (q, cost, price)) in by_product {
+        for ((product, code), (q, cost, price)) in by_product {
             if q != 0 {
-                stock.push((cur.branch_id, product, None, q, cost, price, day_of(if q > 0 { cur.date } else { p.sale_date })));
+                stock.push((cur.branch_id, product, None, q, cost, price, day_of(if q > 0 { cur.date } else { p.sale_date }), if q < 0 { code } else { None }));
             }
         }
     }
@@ -1166,7 +1191,7 @@ pub async fn on_approved(conn: &mut PgConnection, ctx: &Ctx, a: &ApprovalRow) ->
         }
     }
     // Stock: only the differences (or the whole sale moved).
-    for (branch, product, item, qty, cost, price, day) in &plan.stock {
+    for (branch, product, item, qty, cost, price, day, code) in &plan.stock {
         let kind = if *qty > 0 { "sale_reversal" } else { "sale" };
         if let Some(i) = item {
             if *qty > 0 {
@@ -1189,13 +1214,13 @@ pub async fn on_approved(conn: &mut PgConnection, ctx: &Ctx, a: &ApprovalRow) ->
             }
             continue;
         }
-        let m = Movement::new(*branch, *product, kind, *qty).item(*item).cost(*cost).price(Some(*price)).reference("sale_revision", sale_id).notes(&number).dated(*day);
+        let m = Movement::new(*branch, *product, kind, *qty).item(*item).cost(*cost).price(Some(*price)).reference("sale_revision", sale_id).notes(&number).dated(*day).barcode(code.as_deref());
         let applied = inventory::apply_full(conn, ctx.tenant_id, Some(ctx.user_id), *qty > 0 || s.stock.allow_negative, check, m).await?;
         inventory::record_allocation(conn, ctx.tenant_id, "sale", sale_id, None, *product, &applied.parts).await?;
     }
     if !s.stock.allow_negative {
         let mut checked: Vec<Uuid> = Vec::new();
-        for (branch, product, _, qty, _, _, day) in &plan.stock {
+        for (branch, product, _, qty, _, _, day, _) in &plan.stock {
             if let (true, Some(d)) = (*qty < 0, day) {
                 if !checked.contains(product) {
                     checked.push(*product);

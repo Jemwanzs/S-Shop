@@ -1,6 +1,11 @@
 import type { PosProduct, Settings } from "@/lib/types";
 import { toNum } from "@/lib/format";
 import type { ScanSource } from "@/lib/scan";
+import { t } from "@/lib/i18n";
+
+/** Roadmap 207: what a scanned barcode can supply at this branch (same wording as the server's refusal). */
+export const barcodeOnly = (n: number) =>
+  `${t("Only")} ${Math.max(0, n)} ${t(n === 1 ? "unit is available under this barcode in the selected branch." : "units are available under this barcode in the selected branch.")} ${t("Additional units may be available under other barcodes.")}`;
 
 /**
  * One pricing model: the selling price is the truth; the discount is derived
@@ -17,7 +22,8 @@ export interface CartLine {
   barcodeSource?: ScanSource;
   /** Roadmap 115: this line's own sale date (yyyy-mm-dd); unset = the sale's date. */
   saleDate?: string;
-  /** Roadmap 206: units the scanned shared barcode can supply at this branch (its own plus unassigned units). */
+  /** Roadmap 206/207: units the scanned shared barcode can supply at this branch (its own units; plus unassigned units
+   * only while the product has not been counted by barcode here). */
   barcodeAvailable?: number;
 }
 

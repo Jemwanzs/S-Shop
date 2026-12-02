@@ -13,7 +13,30 @@ use crate::error::{refused, rule, AppResult};
 
 /// Roadmap 206: the refusal when a scanned shared barcode has no units left at the branch.
 pub const BARCODE_SHORT_TITLE: &str = "Insufficient stock for this barcode";
-pub const BARCODE_SHORT: &str = "Insufficient stock for this barcode. Other units of this product may be available under different barcodes.";
+/// Roadmap 207: a sale of a product counted by barcode at the branch that does not say which barcode the units carry.
+pub const BARCODE_NEEDED_TITLE: &str = "Scan the barcode";
+pub const BARCODE_NEEDED: &str = "This product's stock is kept per barcode at this branch — scan the barcode of each unit sold.";
+
+/// Roadmap 207: the refusal when a sale asks more of a barcode than it holds at the branch.
+pub fn barcode_short(available: i32) -> String {
+    let units = if available == 1 { "1 unit is".to_string() } else { format!("{} units are", available.max(0)) };
+    format!("Only {units} available under this barcode in the selected branch. Additional units may be available under other barcodes.")
+}
+
+/// Roadmap 207: what one shared barcode can supply at a branch. `counted`: the product was counted by barcode there, so
+/// the barcode sells only its own units; otherwise (never counted) it may also sell unassigned units.
+#[derive(Debug, Clone, Copy)]
+pub struct BarcodeStock {
+    pub own: i32,
+    pub unassigned: i32,
+    pub counted: bool,
+}
+
+impl BarcodeStock {
+    pub fn available(&self) -> i32 {
+        if self.counted { self.own } else { self.own + self.unassigned }
+    }
+}
 
 /// Roadmap 206: how a movement was spread over barcodes — (barcode, signed quantity); `None` = units not assigned to a
 /// barcode. The parts add up to the movement.
@@ -169,14 +192,26 @@ pub async fn barcode_split(conn: &mut PgConnection, branch_id: Uuid, product_id:
     Ok((held, (i64::from(on_hand) - held).max(0) as i32))
 }
 
-/// Roadmap 206: units one barcode can supply at a branch — its own balance plus unassigned units (never another
-/// barcode's units).
-pub async fn barcode_available(conn: &mut PgConnection, branch_id: Uuid, product_id: Uuid, barcode: &str) -> AppResult<(i32, i32)> {
-    let on_hand: i32 = sqlx::query_scalar("SELECT COALESCE((SELECT on_hand FROM stock_levels WHERE branch_id = $1 AND product_id = $2), 0)")
+/// Roadmap 207: the product's stock at the branch has been counted by barcode (strict barcode stock).
+pub async fn barcode_counted(conn: &mut PgConnection, branch_id: Uuid, product_id: Uuid) -> AppResult<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM stock_levels WHERE branch_id = $1 AND product_id = $2 AND barcode_counted_at IS NOT NULL)")
         .bind(branch_id)
         .bind(product_id)
         .fetch_one(&mut *conn)
-        .await?;
+        .await?)
+}
+
+/// Roadmap 206/207: units one barcode can supply at a branch — its own balance, plus unassigned units only while the
+/// product has not been counted by barcode there (never another barcode's units).
+pub async fn barcode_available(conn: &mut PgConnection, branch_id: Uuid, product_id: Uuid, barcode: &str) -> AppResult<BarcodeStock> {
+    let (on_hand, counted): (i32, bool) = sqlx::query_as(
+        "SELECT COALESCE((SELECT on_hand FROM stock_levels WHERE branch_id = $1 AND product_id = $2), 0),
+                EXISTS (SELECT 1 FROM stock_levels WHERE branch_id = $1 AND product_id = $2 AND barcode_counted_at IS NOT NULL)",
+    )
+    .bind(branch_id)
+    .bind(product_id)
+    .fetch_one(&mut *conn)
+    .await?;
     let own: i32 = sqlx::query_scalar("SELECT COALESCE((SELECT on_hand FROM barcode_levels WHERE branch_id = $1 AND product_id = $2 AND barcode = $3), 0)")
         .bind(branch_id)
         .bind(product_id)
@@ -184,7 +219,7 @@ pub async fn barcode_available(conn: &mut PgConnection, branch_id: Uuid, product
         .fetch_one(&mut *conn)
         .await?;
     let (_, unassigned) = barcode_split(conn, branch_id, product_id, on_hand).await?;
-    Ok((own, unassigned))
+    Ok(BarcodeStock { own, unassigned, counted })
 }
 
 async fn bump(conn: &mut PgConnection, tenant_id: Uuid, branch_id: Uuid, product_id: Uuid, barcode: &str, delta: i32) -> AppResult<()> {
@@ -214,9 +249,10 @@ async fn bump(conn: &mut PgConnection, tenant_id: Uuid, branch_id: Uuid, product
 }
 
 /// Roadmap 206: spread a change over barcodes (the stock level row is already locked by the caller). Adding: under the
-/// given barcode, else unassigned. Removing under a barcode: its own units, then unassigned units — never another
-/// barcode's (refused when short, unless negative stock is allowed). Removing without a barcode: unassigned units first,
-/// then the barcodes with the most units.
+/// given barcode, else unassigned. Removing under a barcode: its own units, then (only while the product has not been
+/// counted by barcode at the branch, roadmap 207) unassigned units — never another barcode's (refused when short, unless
+/// negative stock is allowed). Removing without a barcode: unassigned units first, then the barcodes with the most units —
+/// except a sale of a product counted by barcode, which must name the barcode (roadmap 207).
 async fn spread(conn: &mut PgConnection, tenant_id: Uuid, level: Level, allow_negative: bool, check: Check, m: &Movement<'_>) -> AppResult<Parts> {
     if m.stock_item_id.is_some() {
         return Ok(vec![(None, m.quantity)]);
@@ -229,6 +265,8 @@ async fn spread(conn: &mut PgConnection, tenant_id: Uuid, level: Level, allow_ne
     }
     let need = -m.quantity;
     let (_, unassigned) = barcode_split(conn, m.branch_id, m.product_id, level.on_hand).await?;
+    let counted = barcode_counted(conn, m.branch_id, m.product_id).await?;
+    let enforced = !allow_negative && check != Check::None;
     let mut parts: Parts = Vec::new();
     if let Some(code) = m.barcode {
         let own: i32 = sqlx::query_scalar("SELECT COALESCE((SELECT on_hand FROM barcode_levels WHERE branch_id = $1 AND product_id = $2 AND barcode = $3), 0)")
@@ -237,8 +275,10 @@ async fn spread(conn: &mut PgConnection, tenant_id: Uuid, level: Level, allow_ne
             .bind(code)
             .fetch_one(&mut *conn)
             .await?;
-        if need > own + unassigned && !allow_negative && check != Check::None {
-            return Err(refused(BARCODE_SHORT_TITLE, format!("{BARCODE_SHORT} ({code}: {} available here)", own + unassigned)));
+        // Roadmap 207: counted by barcode here — a barcode sells only its own units.
+        let pool = if counted { own } else { own + unassigned };
+        if need > pool && enforced {
+            return Err(refused(BARCODE_SHORT_TITLE, format!("{} ({code})", barcode_short(pool))));
         }
         let take = need.min(own);
         if take > 0 {
@@ -249,6 +289,9 @@ async fn spread(conn: &mut PgConnection, tenant_id: Uuid, level: Level, allow_ne
             parts.push((None, -(need - take)));
         }
         return Ok(parts);
+    }
+    if counted && enforced && m.kind == "sale" && m.stock_item_id.is_none() {
+        return Err(refused(BARCODE_NEEDED_TITLE, BARCODE_NEEDED));
     }
     let from_unassigned = need.min(unassigned);
     if from_unassigned > 0 {
@@ -497,6 +540,12 @@ pub async fn set_counts(
     if counts.values().any(|n| *n < 0) || counted > total {
         return Err(rule("The units counted per barcode cannot exceed the total counted"));
     }
+    // Roadmap 207: from now on this product's stock here is kept strictly per barcode.
+    sqlx::query("UPDATE stock_levels SET barcode_counted_at = now() WHERE branch_id = $1 AND product_id = $2")
+        .bind(branch_id)
+        .bind(product_id)
+        .execute(&mut *conn)
+        .await?;
     let current: Vec<(String, i32)> = sqlx::query_as("SELECT barcode, on_hand FROM barcode_levels WHERE branch_id = $1 AND product_id = $2")
         .bind(branch_id)
         .bind(product_id)
@@ -581,4 +630,17 @@ pub async fn release_barcodes(conn: &mut PgConnection, tenant_id: Uuid, user_id:
         moved += n;
     }
     Ok(moved)
+}
+
+/// Roadmap 207: the product's shared barcodes (its main barcode, then its extra ones).
+pub async fn product_codes(conn: &mut PgConnection, tenant_id: Uuid, product_id: Uuid) -> AppResult<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT barcode FROM (SELECT barcode, 0 AS o FROM products WHERE id = $2 AND tenant_id = $1 AND barcode IS NOT NULL
+                              UNION ALL SELECT barcode, 1 FROM product_barcodes WHERE tenant_id = $1 AND product_id = $2) c
+          GROUP BY barcode ORDER BY MIN(o), barcode",
+    )
+    .bind(tenant_id)
+    .bind(product_id)
+    .fetch_all(&mut *conn)
+    .await?)
 }

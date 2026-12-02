@@ -152,10 +152,11 @@ function StockTake() {
         reason,
         lines: [
           ...entered.map(([product_id, v]) => {
-            // Roadmap 206: units counted per barcode (only while they fit the total counted; the rest is unassigned).
+            // Roadmap 206/207: units counted per barcode. They must account for every unit counted — the server refuses a
+            // count that would leave units under no barcode (one barcode could then sell them), naming the shortfall.
             const per = session.byCode?.[product_id];
             const sum = per ? Object.values(per).reduce((a, n) => a + n, 0) : 0;
-            return { product_id, counted: parseInt(v), scanned: session.scanned.includes(product_id), barcode_counts: per && sum > 0 && sum <= parseInt(v) ? per : undefined };
+            return { product_id, counted: parseInt(v), scanned: session.scanned.includes(product_id), barcode_counts: per && sum > 0 ? per : undefined };
           }),
           ...unitLines.map(([product_id, units]) => ({ product_id, barcodes: units })),
         ],

@@ -15,6 +15,7 @@ in/out, customer return, sale reversal, supplier return, damage, loss, write-off
 | **Movements** | The ledger: when, product, barcode, kind, ±qty, branch, reference, user. Rows link to the sale/transfer. |
 | **Adjustments** | Every adjustment with before → after, reason, requester, approver, status. |
 | **Barcoded items** | Individually tracked units by status; **Trace barcode** shows the full life of a code. |
+| **Barcode check** | Roadmap 207, read-only: sales since barcode-level stock that sold more under a scanned barcode than it held (receipt, product, barcode, branch, units under the barcode before the sale, sold, excess, whether the product had been counted by barcode, the discrepancy and the recommended action), and products counted by barcode that hold units under no barcode. Nothing is cancelled or corrected from here. |
 
 *Values need financial permission unless valuation is “at selling price”. At selling price, each branch's stock is valued at
 that branch's price (roadmap 176).
@@ -61,21 +62,34 @@ stock receiving submissions* (on), *Block additional receiving for products pend
 *Allow users to notify assigned approvers* (on). Imports (opening stock from Excel) are approved as a batch and are not
 checked against single receipts.
 
-## Stock per barcode (roadmap 206)
+## Stock per barcode (roadmaps 206, 207)
 A product with several shared barcodes keeps a separate balance for **each barcode at each branch**
 (Tenant → Branch → Product → Barcode → Quantity); the product's stock at a branch is the sum of its barcodes plus any
 **unassigned** units. Unassigned units are those received before barcode tracking (existing stock is never spread
-across barcodes) or without a barcode; they sell under any of the product's barcodes, and a stock take by barcode assigns
-them. Everywhere stock moves, the barcode follows:
+across barcodes) or without a barcode. A stock take by barcode assigns them.
+
+**Counted by barcode (roadmap 207).** Once a stock take with per-barcode counts is applied for a product at a branch, that
+product's stock there is kept **strictly per barcode**:
+- a scanned barcode sells **only its own units** — never unassigned units, never another barcode's: *Only 3 units are
+  available under this barcode in the selected branch. Additional units may be available under other barcodes.*;
+- every unit sold names its barcode (a sale line without one is refused: *Scan the barcode*); at the till the item is
+  scanned even when picked from the list;
+- a stock take counts **every unit under its barcode** (a count leaving units under no barcode is refused; a product with
+  one barcode counts all units under it); a typed total without scanning is refused (*Count by barcode*);
+- a receipt says which barcode the units come under (one barcode: automatic; several: scanned or entered per barcode).
+
+Products **never counted by barcode** keep the earlier behaviour: their units are unassigned and sell under any of their
+barcodes, until counted. Everywhere stock moves, the barcode follows:
 
 | Where | What happens to barcode balances |
 |---|---|
-| Receive stock | Several barcodes: each its counted units; one barcode: all units; no barcode: unassigned |
-| Sale / credit sale / order (scanned) | The scanned barcode's own units, then unassigned units — never another barcode's; refused with *Insufficient stock for this barcode. Other units of this product may be available under different barcodes.* |
-| Sale without scanning | Unassigned units first, then the barcodes holding most (the barcodes used are recorded) |
+| Receive stock | Several barcodes: each its counted units; one barcode: all units; no barcode: unassigned (counted by barcode: the product's only barcode, otherwise refused — *Scan the barcode*) |
+| Sale / credit sale / split payment / offline sale when synced (barcode on the line) | The barcode's own units (plus unassigned units only while never counted by barcode) — never another barcode's; refused with *Only n units are available under this barcode in the selected branch. Additional units may be available under other barcodes.* However the barcode was captured |
+| Sale without a barcode | Counted by barcode: refused (*Scan the barcode*). Never counted: unassigned units first, then the barcodes holding most (the barcodes used are recorded). Order completions: unassigned first, then the barcodes holding most |
 | Cancel, return, credit item return, exchange, approved Edit Sale | Units come back under the barcode they were sold under (the returned line's first), at their branch |
 | Transfer | Leaves under its barcodes and is received under the same barcodes at the destination (short / damaged units are written off) |
-| Stock take | Scanning counts each unit under the barcode read; on approval each barcode becomes its counted units, the rest of the total is unassigned |
+| Stock take | Scanning counts each unit under the barcode read; every unit counted must be under a barcode (roadmap 207); on approval each barcode becomes its counted units and the product becomes *counted by barcode* at the branch |
+| Approved Edit Sale adding units | Taken from the barcode of the line they are added to; a new line of a counted product is scanned |
 | Adjustments, write-offs | Optionally under a chosen barcode (*Barcode* field); otherwise unassigned units first |
 | Deleting a receipt line | Removed from the barcode it was received under |
 | Barcode removed from the product, main barcode replaced, or product switched to individually tracked items | The units held under it stay in stock as unassigned (recorded in the ledger; the product's stock is unchanged) |
@@ -121,6 +135,11 @@ decide those in Approvals. Receiving, transfers, adjustments (including a recoun
 `/stock/count`: a count sheet of all quantity-tracked products; enter counted quantities, see variances live, submit →
 one recount adjustment per variance (applied or sent for approval).
 
+
+**Per barcode (roadmap 207).** Scans of a product's shared barcodes are counted under each barcode; when any unit of a
+product was scanned, the counted total must equal the units scanned (*Aventus: 3 of 9 units were counted by barcode —
+scan the other 6…*), so no unit is left under no barcode for one barcode to sell later. A product counted by barcode is
+always recounted by scanning.
 
 **Scanning (roadmap 153).** Scans of a shared barcode count up, corrected in the counter or the row; zero is a real count
 and a negative one is refused. Individually tracked units count once each: *Labels to check* lists labels that are

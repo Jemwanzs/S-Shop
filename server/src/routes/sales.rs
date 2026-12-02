@@ -59,6 +59,8 @@ struct PosProduct {
     on_hand: i32,
     reserved: i32,
     available: i32,
+    /// Roadmap 207: counted by barcode at this branch — every unit sold names its barcode.
+    barcode_counted: bool,
     primary_photo_id: Option<Uuid>,
     photo_count: i64,
     /// Roadmap 110: sales performance rank at this branch (1 = top) and its score, when ranking is on.
@@ -111,6 +113,7 @@ async fn pos_products(State(state): State<AppState>, ctx: Ctx, Query(q): Query<P
                 p.loyalty_eligible, p.loyalty_threshold, p.loyalty_points_per,
                 COALESCE(sl.on_hand,0) AS on_hand, COALESCE(sl.reserved,0) AS reserved,
                 COALESCE(sl.on_hand,0) - COALESCE(sl.reserved,0) AS available,
+                (sl.barcode_counted_at IS NOT NULL AND NOT p.track_items) AS barcode_counted,
                 (SELECT ph.id FROM product_photos ph WHERE ph.product_id = p.id ORDER BY ph.is_primary DESC, ph.sort_order LIMIT 1) AS primary_photo_id,
                 (SELECT COUNT(*) FROM product_photos ph WHERE ph.product_id = p.id) AS photo_count,
                 r.rank, r.score AS rank_score
@@ -483,9 +486,10 @@ async fn prepare_lines(
             }
         }
 
-        // Roadmap 206: a shared barcode scanned (or typed) at the till sells from that barcode's own units.
-        let stock_barcode = match (&barcode, &scan_source) {
-            (Some(code), Some(_)) if !p.track_items && super::catalog::is_product_barcode(&mut *conn, ctx.tenant_id, l.product_id, code).await? => Some(code.clone()),
+        // Roadmap 206/207: a line naming one of the product's shared barcodes sells from that barcode's own units — however
+        // the barcode was captured (a request cannot widen a barcode's stock by leaving out how it was scanned).
+        let stock_barcode = match &barcode {
+            Some(code) if !p.track_items && super::catalog::is_product_barcode(&mut *conn, ctx.tenant_id, l.product_id, code).await? => Some(code.clone()),
             _ => None,
         };
         let line_total = round2(l.unit_price * Decimal::from(l.quantity));
@@ -1191,7 +1195,9 @@ async fn check_barcode(State(state): State<AppState>, ctx: Ctx, Json(b): Json<Ch
         Some(expected) => check_product_barcode(&mut conn, ctx.tenant_id, b.product_id, &name, &expected, code).await?,
         None => return Err(refused("No barcode registered", format!("{name} has no barcode on record, so it cannot be cleared by scanning."))),
     }
-    Ok(Json(json!({ "ok": true, "barcode": code })))
+    // Roadmap 207: what this barcode can supply here, so the till caps the line at it.
+    let s = crate::inventory::barcode_available(&mut conn, branch, b.product_id, code).await?;
+    Ok(Json(json!({ "ok": true, "barcode": code, "barcode_stock": { "barcode": code, "own": s.own, "unassigned": s.unassigned, "counted": s.counted, "available": s.available() } })))
 }
 
 async fn create(State(state): State<AppState>, ctx: Ctx, Json(b): Json<CreateBody>) -> AppResult<Json<Value>> {

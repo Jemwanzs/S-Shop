@@ -545,9 +545,17 @@ Stock, transfers, approvals, expenses, customers and reports for your branches.
 #### Sell a product that has several barcodes
 
 1. Scan the barcode on the item. S'Shop sells it from that barcode's own stock at your branch.
-2. When that barcode has no units left, the scan is refused: Insufficient stock for this barcode. Other units of this product may be available under different barcodes — scan the barcode on another unit.
-3. Units of one product under different barcodes are grouped in the cart (for example 3 units · 2 barcodes); change or remove each barcode's line on its own.
-4. Returns, cancellations and corrected sales put the units back under the barcode they were sold under. See each barcode's stock under Products → (product) → Stock by barcode.
+2. When that barcode has no units left, the scan is refused: Only 3 units are available under this barcode in the selected branch. Additional units may be available under other barcodes — scan the barcode on another unit. The + button and the quantity in the item sheet stop at the same limit.
+3. A product counted by barcode at your branch is always scanned — picking it from the list asks you to scan the item before it can be added.
+4. Units of one product under different barcodes are grouped in the cart (for example 3 units · 2 barcodes); change or remove each barcode's line on its own.
+5. Returns, cancellations and corrected sales put the units back under the barcode they were sold under. See each barcode's stock under Products → (product) → Stock by barcode.
+
+#### Count stock by barcode
+
+1. Open Stock → Stock take and scan every unit of a product with several barcodes — each scan counts under the barcode read.
+2. Every unit counted must be scanned: if 3 were scanned and you type 9, S'Shop asks you to scan the other 6, so no unit is left under no barcode.
+3. Once approved, each barcode keeps exactly its counted units and the product is counted by barcode at your branch: each barcode sells only its own units, and receipts say which barcode the units come under.
+4. Stock → Barcode check lists sales that sold more under a barcode than it held, and counted products with units under no barcode — recount those by scanning. Nothing is changed automatically.
 
 #### Count stock (stock take)
 

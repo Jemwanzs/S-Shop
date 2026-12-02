@@ -15,7 +15,7 @@ import { ResponsiveDialog } from "@/components/ResponsiveDialog";
 import { BarcodeScanner, type ScanOutcome } from "@/components/BarcodeScanner";
 import { PhotoGallery } from "@/components/PhotoGallery";
 import { StockIndicator } from "@/components/Badges";
-import type { CartLine } from "./cart";
+import { barcodeOnly, type CartLine } from "./cart";
 import { rankExplanation } from "./RankStars";
 import { SaleDateInput, dayLabel } from "./SaleDate";
 import { useManualBarcodes, type ScanSource } from "@/lib/scan";
@@ -37,6 +37,7 @@ export function ItemSheet({
   initialBarcode,
   saleDate,
   today,
+  inCart,
 }: {
   product: PosProduct | null;
   editing?: CartLine | null;
@@ -47,10 +48,12 @@ export function ItemSheet({
   /** Roadmap 115: the sale's date (yyyy-mm-dd) and today; a line may have its own date. */
   saleDate: string;
   today: string;
+  /** Roadmap 207: units of this product already on the cart's other lines (all of them, and under `barcode`). */
+  inCart?: (barcode?: string) => { product: number; barcode: number };
 }) {
   const { profile, can } = useSession();
   const verify = (code: string) =>
-    api<{ ok: boolean }>("/sales/check-barcode", { body: { product_id: product!.id, barcode: code } });
+    api<{ ok: boolean; barcode_stock?: { available: number; counted: boolean } }>("/sales/check-barcode", { body: { product_id: product!.id, barcode: code } });
   const s = profile!.settings;
   // Roadmap 131: a product without a selling price yet — the cashier types the price (never 0 by accident); there is
   // no marked price to discount from.
@@ -61,6 +64,8 @@ export function ItemSheet({
   const [discount, setDiscount] = useState("");
   const [barcode, setBarcode] = useState<string | undefined>();
   const [barcodeSource, setBarcodeSource] = useState<ScanSource | undefined>();
+  // Roadmap 207: what the scanned shared barcode can supply at this branch (server-checked).
+  const [cap, setCap] = useState<number | undefined>();
   const typingAllowed = useManualBarcodes("sale");
   const [scan, setScan] = useState(false);
   const [photos, setPhotos] = useState(false);
@@ -75,6 +80,7 @@ export function ItemSheet({
     setDiscount(p != null && product.marked_price != null && markedPrice - p > 0 ? String(markedPrice - p) : "");
     setBarcode(editing?.barcode);
     setBarcodeSource(editing?.barcodeSource);
+    setCap(editing?.barcodeAvailable);
     setShowOther(false);
     setLineDate(editing?.saleDate ?? saleDate);
   }, [product, editing, markedPrice, saleDate]);
@@ -85,7 +91,7 @@ export function ItemSheet({
     let live = true;
     if (initialBarcode.source === "manual" && !typingAllowed) return;
     verify(initialBarcode.code)
-      .then(() => { if (live) { setBarcode(initialBarcode.code); setBarcodeSource(initialBarcode.source); } })
+      .then((r) => { if (live) { setBarcode(initialBarcode.code); setBarcodeSource(initialBarcode.source); setCap(product.track_items ? undefined : r.barcode_stock?.available); } })
       .catch((e) => live && toast.error(e));
     return () => {
       live = false;
@@ -110,11 +116,16 @@ export function ItemSheet({
   const diff = noPrice ? 0 : unit - markedPrice;
   const unitDisc = noPrice ? 0 : markedPrice - unit;
   const overMax = product.max_discount !== null && unitDisc > toNum(product.max_discount);
-  const needsBarcode = product.track_items || (s.sales.require_barcode_clearance && !!product.barcode);
+  // Roadmap 207: a product counted by barcode at this branch is sold under the barcode each unit carries.
+  const needsBarcode = product.track_items || (s.sales.require_barcode_clearance && !!product.barcode) || !!product.barcode_counted;
   // `barcode` is only set after the server confirmed it belongs to this product, branch and available stock.
   const barcodeOk = !needsBarcode || !!barcode;
   const belowMarkedBlocked = unitDisc > 0 && !can("sales.discount");
-  const maxQty = Math.max(product.available, 0);
+  // The most this line may hold: the product's stock less its other cart lines, and (roadmap 207) the scanned barcode's
+  // own units less that barcode's other lines — never another barcode's units.
+  const others = inCart?.(barcode) ?? { product: 0, barcode: 0 };
+  const byBarcode = cap == null || s.stock.allow_negative ? Infinity : cap - others.barcode;
+  const maxQty = Math.max(Math.min(product.available - others.product, byBarcode), 0);
   const valid = (noPrice ? unit > 0 : unit >= 0) && price !== "" && qty >= 1 && qty <= maxQty && barcodeOk && !belowMarkedBlocked;
 
   const onScan = async (code: string, source?: ScanSource): Promise<ScanOutcome | void> => {
@@ -123,9 +134,14 @@ export function ItemSheet({
       return { tone: "error", title: t("Already in this sale"), detail: t("This item has already been added to the cart.") };
     }
     setBarcode(undefined);
-    await verify(code); // throws a titled error (mismatch, wrong branch, sold …) shown inside the scanner
+    const r = await verify(code); // throws a titled error (mismatch, wrong branch, sold …) shown inside the scanner
+    const available = product.track_items ? undefined : r.barcode_stock?.available;
+    setCap(available);
     setBarcode(code);
     setBarcodeSource(source);
+    if (available != null && !s.stock.allow_negative && available - (inCart?.(code).barcode ?? 0) <= 0) {
+      return { tone: "error", title: barcodeOnly(available), detail: `${t("Insufficient stock for this barcode")} · ${code}` };
+    }
   };
 
   return (
@@ -140,7 +156,7 @@ export function ItemSheet({
             size="lg"
             className="w-full"
             disabled={!valid}
-            onClick={() => onSave({ key: editing?.key, product, quantity: qty, unitPrice: unit, barcode, barcodeSource, saleDate: lineDate !== saleDate ? lineDate : undefined })}
+            onClick={() => onSave({ key: editing?.key, product, quantity: qty, unitPrice: unit, barcode, barcodeSource, barcodeAvailable: product.track_items ? undefined : cap, saleDate: lineDate !== saleDate ? lineDate : undefined })}
           >
             {editing ? "Update item" : "Add to cart"} · <span className="num">{money(unit * qty)}</span>
           </Button>
@@ -158,7 +174,7 @@ export function ItemSheet({
           </div>
 
           <div className="grid grid-cols-2 gap-4">
-            <Field label="Quantity" hint={qtyLocked ? (product.track_items ? "One per scanned item" : "Locked to 1") : `Max ${count(maxQty)}`}>
+            <Field label="Quantity" hint={qtyLocked ? (product.track_items ? "One per scanned item" : "Locked to 1") : cap != null && !s.stock.allow_negative && barcode ? barcodeOnly(cap) : `Max ${count(maxQty)}`}>
               <div className="flex h-11 items-center rounded-lg border">
                 <button type="button" className="tap flex items-center justify-center disabled:opacity-40" disabled={qtyLocked || qty <= 1} onClick={() => setQty(qty - 1)} aria-label="Less">
                   <Minus className="h-4 w-4" />

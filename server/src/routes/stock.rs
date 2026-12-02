@@ -40,6 +40,7 @@ pub fn routes() -> Router<AppState> {
         .route("/stock/count/pending", get(count_pending))
         .route("/stock/receive/pending", get(receive_pending))
         .route("/stock/barcodes/{product_id}", get(barcode_stock))
+        .route("/stock/barcode-reconciliation", get(barcode_reconciliation))
         .route("/stock/receive/pending/{id}/notify", post(receive_pending_notify))
         .route("/stock/position", get(position))
 }
@@ -631,10 +632,23 @@ async fn execute_receipt(conn: &mut PgConnection, ctx: &Ctx, b: &ReceiveBody, ap
     } else {
         // Roadmap 206: shared barcodes received are held under each barcode at this branch (several barcodes: their
         // counts; one barcode: all the units). Without a barcode the units are unassigned.
+        let codes = inventory::product_codes(conn, ctx.tenant_id, b.product_id).await?;
+        let only_code = if codes.len() == 1 { codes.into_iter().next() } else { None };
         let split: Vec<(Option<&str>, i32)> = if !b.barcode_counts.is_empty() {
             b.barcode_counts.iter().filter(|(_, n)| **n > 0).map(|(c, n)| (Some(c.as_str()), *n)).collect()
         } else if b.barcodes.len() == 1 {
             vec![(Some(b.barcodes[0].as_str()), b.quantity)]
+        } else if inventory::barcode_counted(conn, branch, b.product_id).await? {
+            // Roadmap 207: counted by barcode here — units received without a barcode would belong to no barcode.
+            match only_code.as_deref() {
+                Some(code) => vec![(Some(code), b.quantity)],
+                None => {
+                    return Err(refused(
+                        "Scan the barcode",
+                        format!("{}'s stock is kept per barcode at this branch — scan the barcode of the units received (or enter the units per barcode).", p.name),
+                    ))
+                }
+            }
         } else {
             vec![(None, b.quantity)]
         };
@@ -1005,15 +1019,44 @@ async fn submit_adjustment(conn: &mut PgConnection, ctx: &Ctx, b: AdjustBody) ->
         }
         _ => return Err(bad("Unknown adjustment type")),
     };
-    let by_barcode = b.kind == "count" && !p.track_items && b.barcode_counts.as_ref().is_some_and(|c| !c.is_empty());
+    // Roadmap 206/207: a count per barcode accounts for every unit counted — none is left unassigned for one barcode to
+    // sell later. Once a product has been counted by barcode at the branch, it is always counted that way.
+    let mut counts = b.barcode_counts.clone().unwrap_or_default();
+    let mut by_barcode = false;
+    if b.kind == "count" && !p.track_items {
+        let counted = b.counted_qty.unwrap_or(0).max(0);
+        let codes = inventory::product_codes(conn, ctx.tenant_id, b.product_id).await?;
+        let strict = inventory::barcode_counted(conn, branch, b.product_id).await?;
+        if counts.values().any(|n| *n < 0) {
+            return Err(bad("The units counted per barcode cannot be negative"));
+        }
+        if !counts.is_empty() || (strict && !codes.is_empty()) {
+            let sum: i32 = counts.values().sum();
+            if sum != counted {
+                if codes.len() == 1 && counts.keys().all(|c| *c == codes[0]) {
+                    // One barcode: every unit counted carries it.
+                    counts = std::collections::BTreeMap::from([(codes[0].clone(), counted)]);
+                } else if counts.is_empty() {
+                    return Err(refused(
+                        "Count by barcode",
+                        format!("{} is counted by barcode at this branch — scan each unit to count it, so every barcode keeps its own quantity.", p.name),
+                    ));
+                } else {
+                    return Err(refused(
+                        "Count every unit by barcode",
+                        format!(
+                            "{}: {sum} of {counted} units were counted by barcode — scan the other {} so every unit is counted under its own barcode.",
+                            p.name,
+                            (counted - sum).abs()
+                        ),
+                    ));
+                }
+            }
+            by_barcode = true;
+        }
+    }
     if delta == 0 && !by_barcode {
         return Err(rule("No change: the quantity matches the current stock"));
-    }
-    if let Some(c) = b.barcode_counts.as_ref().filter(|_| by_barcode) {
-        let counted = b.counted_qty.unwrap_or(0).max(0);
-        if c.values().any(|n| *n < 0) || c.values().sum::<i32>() > counted {
-            return Err(bad("The units counted per barcode cannot exceed the total counted"));
-        }
     }
     // Roadmap 206: a shared barcode named on a removal or a return (never for counts, which use barcode_counts).
     let shared_barcode = if p.track_items || b.kind == "count" { None } else { b.barcode.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string) };
@@ -1058,7 +1101,7 @@ async fn submit_adjustment(conn: &mut PgConnection, ctx: &Ctx, b: AdjustBody) ->
     .bind(b.reason.trim())
     .bind(ctx.user_id)
     .bind(&shared_barcode)
-    .bind(if by_barcode { b.barcode_counts.as_ref().map(sqlx::types::Json) } else { None })
+    .bind(if by_barcode { Some(sqlx::types::Json(&counts)) } else { None })
     .fetch_one(&mut *conn)
     .await?;
 
@@ -1830,6 +1873,91 @@ async fn receive_pending_notify(State(state): State<AppState>, ctx: Ctx, Path(id
 
 /// A product's stock per shared barcode at each branch the person may see: received, sold, returned, transferred,
 /// adjusted and on hand, with the units not assigned to a barcode — the product's total is their sum.
+/// Roadmap 207: barcode stock reconciliation (read-only — nothing is cancelled, moved or corrected here).
+///
+/// * `sales` — completed sale lines since barcode-level stock went live (roadmap 206) that sold more units under a scanned
+///   shared barcode than the barcode held at the branch (the rest came from units not assigned to any barcode).
+///   `counted_before` = the product had been counted by barcode at that branch before the sale: those sales exceeded the
+///   barcode's counted stock (the reported fault); the others sold unassigned stock of a product not yet counted.
+/// * `positions` — products counted by barcode at a branch that still hold units under no barcode, or whose barcode
+///   balances do not add up to the stock level.
+async fn barcode_reconciliation(State(state): State<AppState>, ctx: Ctx) -> AppResult<Json<Value>> {
+    ctx.require_any(&["stock.view", "stock.adjust"])?;
+    let mut conn = state.db.acquire().await?;
+    let since: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar("SELECT installed_on FROM _sqlx_migrations WHERE version = 64")
+        .fetch_optional(&mut *conn)
+        .await?;
+    #[allow(clippy::type_complexity)]
+    let sales: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>, Uuid, String, Uuid, String, String, i32, i64, bool)> = sqlx::query_as(
+        // Per sale, product and barcode, net of returns and corrections (units added by an approved Edit Sale are
+        // allocated to the sale, not to one line).
+        "WITH sold AS (
+             SELECT s.id AS sale_id, s.tenant_id, s.receipt_no, s.created_at, s.branch_id, si.product_id, si.barcode,
+                    SUM(si.quantity - si.returned_qty)::int AS sold
+               FROM sale_items si JOIN sales s ON s.id = si.sale_id JOIN products p ON p.id = si.product_id
+              WHERE s.tenant_id = $1 AND s.branch_id = ANY($2) AND s.status <> 'cancelled' AND s.created_at >= COALESCE($3, now())
+                AND si.stock_item_id IS NULL AND si.barcode IS NOT NULL
+                AND (p.barcode = si.barcode OR EXISTS (SELECT 1 FROM product_barcodes pb WHERE pb.product_id = si.product_id AND pb.barcode = si.barcode))
+              GROUP BY s.id, s.tenant_id, s.receipt_no, s.created_at, s.branch_id, si.product_id, si.barcode),
+         checked AS (
+             SELECT x.*, COALESCE((SELECT SUM(a.quantity - a.returned) FROM stock_barcode_allocations a
+                                    WHERE a.ref_type = 'sale' AND a.ref_id = x.sale_id AND a.product_id = x.product_id AND a.barcode = x.barcode), 0)::bigint AS under_code
+               FROM sold x)
+         SELECT c.sale_id, c.receipt_no, c.created_at, b.id, b.name, p.id, p.name, c.barcode, c.sold, c.under_code,
+                EXISTS (SELECT 1 FROM stock_adjustments ad
+                         WHERE ad.tenant_id = c.tenant_id AND ad.branch_id = c.branch_id AND ad.product_id = c.product_id AND ad.kind = 'count'
+                           AND ad.status = 'applied' AND ad.barcode_counts IS NOT NULL AND COALESCE(ad.decided_at, ad.created_at) <= c.created_at) AS counted_before
+           FROM checked c JOIN products p ON p.id = c.product_id JOIN branches b ON b.id = c.branch_id
+          WHERE c.sold > c.under_code
+          ORDER BY counted_before DESC, c.created_at DESC
+          LIMIT 500",
+    )
+    .bind(ctx.tenant_id)
+    .bind(&ctx.branch_ids)
+    .bind(since)
+    .fetch_all(&mut *conn)
+    .await?;
+    #[allow(clippy::type_complexity)]
+    let positions: Vec<(Uuid, String, Uuid, String, i32, i64, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+        "SELECT b.id, b.name, p.id, p.name, sl.on_hand,
+                COALESCE((SELECT SUM(l.on_hand) FROM barcode_levels l WHERE l.branch_id = sl.branch_id AND l.product_id = sl.product_id), 0)::bigint AS held,
+                sl.barcode_counted_at
+           FROM stock_levels sl
+           JOIN products p ON p.id = sl.product_id
+           JOIN branches b ON b.id = sl.branch_id
+          WHERE sl.tenant_id = $1 AND sl.branch_id = ANY($2) AND NOT p.track_items AND sl.barcode_counted_at IS NOT NULL
+            AND sl.on_hand <> COALESCE((SELECT SUM(l.on_hand) FROM barcode_levels l WHERE l.branch_id = sl.branch_id AND l.product_id = sl.product_id), 0)
+          ORDER BY b.name, p.name
+          LIMIT 500",
+    )
+    .bind(ctx.tenant_id)
+    .bind(&ctx.branch_ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(Json(json!({
+        "since": since,
+        "sales": sales.into_iter().map(|(sale_id, receipt_no, at, branch_id, branch_name, product_id, product_name, barcode, sold, under_code, counted_before)| {
+            let excess = i64::from(sold) - under_code;
+            json!({
+                "sale_id": sale_id, "receipt_no": receipt_no, "at": at, "branch_id": branch_id, "branch_name": branch_name,
+                "product_id": product_id, "product_name": product_name, "barcode": barcode,
+                "available_before": under_code, "sold": sold, "excess": excess, "counted_before": counted_before,
+                "discrepancy": if counted_before {
+                    format!("{excess} unit(s) sold under {barcode} beyond its counted stock — taken from units under no barcode, so the barcode balances at {branch_name} no longer match the shelf")
+                } else {
+                    format!("{excess} unit(s) sold under {barcode} from units not yet assigned to any barcode (product not yet counted by barcode)")
+                },
+                "action": format!("Count {product_name} by barcode at {branch_name} (stock take, scanning every unit). Keep the sale as recorded; if the receipt itself is wrong, correct it through Edit Sale or a return — nothing is changed automatically."),
+            })
+        }).collect::<Vec<_>>(),
+        "positions": positions.into_iter().map(|(branch_id, branch_name, product_id, product_name, on_hand, held, counted_at)| json!({
+            "branch_id": branch_id, "branch_name": branch_name, "product_id": product_id, "product_name": product_name,
+            "on_hand": on_hand, "held_by_barcodes": held, "unassigned": i64::from(on_hand) - held, "counted_at": counted_at,
+            "action": format!("Count {product_name} by barcode at {branch_name}, scanning every unit — units under no barcode cannot be sold by scanning."),
+        })).collect::<Vec<_>>(),
+    })))
+}
+
 async fn barcode_stock(State(state): State<AppState>, ctx: Ctx, Path(product_id): Path<Uuid>) -> AppResult<Json<Value>> {
     ctx.require_any(&["stock.view", "products.view"])?;
     let mut conn = state.db.acquire().await?;

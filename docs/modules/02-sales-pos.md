@@ -69,13 +69,18 @@ A compact 50 mm digital receipt, issued once and stored (never changes), with up
 exchanges; PDF, print, image, email (PDF attached), WhatsApp and a secure link — see
 [module 26](26-receipts-and-reconciliation.md).
 
-## Shared barcodes at the till (roadmap 206)
-Scanning a product's shared barcode sells from **that barcode's units at this branch** (plus unassigned units). Once
-they are used up, further scans of it are refused — *Insufficient stock for this barcode. Other units of this product may
-be available under different barcodes.* — even while the product has stock under its other barcodes; the + button stops
-there too. Each barcode is its own cart line; a product scanned under several barcodes is grouped under one heading
+## Shared barcodes at the till (roadmaps 206, 207)
+Scanning a product's shared barcode sells from **that barcode's units at this branch** (plus unassigned units only while
+the product has never been counted by barcode at the branch). Once they are used up, further scans of it are refused —
+*Only 3 units are available under this barcode in the selected branch. Additional units may be available under other
+barcodes.* — even while the product has stock under its other barcodes. The same limit holds for the + button, the
+quantity typed in the item sheet (it shows the barcode's limit), two lines of the same barcode, a product picked from the
+list (a product counted by barcode must be scanned before it is added) and a barcode typed where typing is off (nothing
+is added). Same rules on phones and computers, for every payment method, and for offline sales when they sync. Each barcode is its own cart line; a product scanned under several barcodes is grouped under one heading
 (*n units · m barcodes*), each barcode's line adjusted or removed on its own. The sale keeps the barcode of every line,
-so returns and corrections put units back under it. The server checks everything again when the sale is completed.
+so returns and corrections put units back under it. The server checks everything again when the sale is completed, under
+the product's stock lock (two tills cannot oversell one barcode), whatever the request says about how the barcode was
+scanned.
 
 ## Returns & cancellations
 From the sale page (needs `sales.return` / `sales.cancel`; optionally approval-gated by amount):

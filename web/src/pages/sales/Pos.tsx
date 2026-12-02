@@ -17,7 +17,7 @@ import { Chip, SearchInput } from "@/components/Filters";
 import { EmptyState, Loading, PageHeader } from "@/components/Page";
 import { BarcodeScanner, type ScanOutcome } from "@/components/BarcodeScanner";
 import { ResponsiveDialog } from "@/components/ResponsiveDialog";
-import { totals, type CartLine } from "./pos/cart";
+import { barcodeOnly, totals, type CartLine } from "./pos/cart";
 import { hoursLabel, useOpenNow } from "@/components/Hours";
 import { loadSnapshot, saveSnapshot, type QueuedSale } from "@/lib/offline";
 import { t as translate } from "@/lib/i18n";
@@ -40,7 +40,7 @@ interface Lookup {
   /** Roadmap 173: the scanned code is one of the product's barcodes. */
   barcode_match?: boolean;
   /** Roadmap 206: what this shared barcode can supply here (its own units plus unassigned units). */
-  barcode_stock?: { barcode: string; own: number; unassigned: number; available: number } | null;
+  barcode_stock?: { barcode: string; own: number; unassigned: number; counted?: boolean; available: number } | null;
   product: Product;
   stock_item: { barcode: string; branch_name: string; status: string; in_current_branch: boolean } | null;
   other_branches: { branch_id: string; branch_name: string; available: number }[];
@@ -234,13 +234,21 @@ export default function Pos() {
     // The product barcode clears it at the counter (Require barcode clearance).
     // A typed product barcode still finds the product, but clears it only where typing is allowed.
     const cleared = ownBarcode && !(source === "manual" && !typingAllowed && s.sales.require_barcode_clearance) ? code : undefined;
+    // Roadmap 207: counted by barcode here — every unit is sold under the barcode it carries, so a code that cannot be
+    // used (typed where typing is off) adds nothing rather than a line under no barcode.
+    if ((r.barcode_stock?.counted || p.barcode_counted) && !cleared) {
+      return ownBarcode
+        ? { tone: "error", title: translate(TYPING_OFF) }
+        : { tone: "error", title: translate("Scan the barcode"), detail: translate("This product's stock is kept per barcode at this branch — scan the barcode of each unit sold.") };
+    }
     // Roadmap 206: a shared barcode sells only its own units here (plus units not assigned to any barcode), never
     // another barcode's units, even when the product has stock under other barcodes.
     const barcodeAvailable = cleared ? r.barcode_stock?.available : undefined;
     if (barcodeAvailable != null && !s.stock.allow_negative) {
       const forCode = lines.filter((l) => l.product.id === p.id && l.barcode === code).reduce((a, l) => a + l.quantity, 0);
       if (forCode + 1 > barcodeAvailable) {
-        return { tone: "error", title: translate("Insufficient stock for this barcode"), detail: `${code} · ${forCode} / ${barcodeAvailable} — ${translate("Other units of this product may be available under different barcodes.")}` };
+        // Roadmap 207: the limit itself is the title, so it shows on every screen size.
+        return { tone: "error", title: barcodeOnly(barcodeAvailable), detail: `${translate("Insufficient stock for this barcode")} · ${code}` };
       }
     }
     // Quantity entry locked at the till: the server takes one unit per line, so each scan is its own line. Roadmap 206:
@@ -259,11 +267,12 @@ export default function Pos() {
   const save = (line: Omit<CartLine, "key"> & { key?: string }) => {
     setCart((c) => {
       const rest = c.lines.filter((l) => l.key !== line.key);
-      // Merge identical untracked lines at the same price.
+      // Merge identical untracked lines at the same price — and the same barcode (roadmap 207: each barcode is its own
+      // line, capped at that barcode's units).
       const same = !line.product.track_items && !line.key
-        ? rest.find((l) => l.product.id === line.product.id && l.unitPrice === line.unitPrice && (l.saleDate ?? "") === (line.saleDate ?? ""))
+        ? rest.find((l) => l.product.id === line.product.id && l.unitPrice === line.unitPrice && (l.saleDate ?? "") === (line.saleDate ?? "") && (l.barcode ?? "") === (line.barcode ?? ""))
         : undefined;
-      if (same) return { ...c, lines: rest.map((l) => (l === same ? { ...l, quantity: l.quantity + line.quantity } : l)) };
+      if (same) return { ...c, lines: rest.map((l) => (l === same ? { ...l, quantity: l.quantity + line.quantity, barcodeAvailable: line.barcodeAvailable ?? l.barcodeAvailable } : l)) };
       return { ...c, lines: [...rest, { ...line, key: line.key || newRef() }] };
     });
     setSelected(null);
@@ -419,6 +428,10 @@ export default function Pos() {
         onClose={() => { setSelected(null); setEditing(null); setPrefillBarcode(undefined); }}
         onSave={save}
         takenBarcodes={takenBarcodes}
+        inCart={(barcode) => {
+          const others = cart.lines.filter((l) => l.product.id === selected?.id && l.key !== editing?.key);
+          return { product: others.reduce((a, l) => a + l.quantity, 0), barcode: barcode ? others.filter((l) => l.barcode === barcode).reduce((a, l) => a + l.quantity, 0) : 0 };
+        }}
       />
       <BarcodeScanner open={scan} onOpenChange={setScan} onDetected={onScan} title="Scan to sell" continuous context="sale"
         session={{ lines: scanLines, activeKey: lastScanned, onSet: qtyLockedAtTill ? undefined : setLineQuantity, onRemove: removeLine }} />

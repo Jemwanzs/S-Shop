@@ -20,11 +20,12 @@ import { AdjustDialog } from "./AdjustDialog";
 import { ItemBarcodeActions } from "@/components/ItemBarcodes";
 import { DeletionDialog, MovementActions, voidState } from "./InventoryDeletion";
 import { StockBalancesDialog } from "./StockBalancesDialog";
+import { BarcodeReconciliation } from "./BarcodeReconciliation";
 import { ALL_BRANCHES, BranchFilter, BranchViewNote, branchQuery, useBranchFilter } from "@/components/BranchFilter";
 import { t as tr } from "@/lib/i18n";
 import { ProductName } from "@/components/ProductName";
 
-type Tab = "levels" | "position" | "movements" | "adjustments" | "barcodes";
+type Tab = "levels" | "position" | "movements" | "adjustments" | "barcodes" | "reconcile";
 const LIMIT = 50;
 
 export default function Stock() {
@@ -62,6 +63,8 @@ export default function Stock() {
             { value: "movements", label: "Movements" },
             { value: "adjustments", label: "Adjustments" },
             { value: "barcodes", label: "Barcoded items" },
+            // Roadmap 207: barcode stock reconciliation (read-only).
+            { value: "reconcile", label: "Barcode check" },
           ]}
         />
         <BranchFilter value={view} onChange={setView} className="lg:w-64" />
@@ -72,6 +75,7 @@ export default function Stock() {
       {tab === "movements" && <Movements view={view} productId={params.get("product") ?? undefined} />}
       {tab === "adjustments" && <Adjustments view={view} />}
       {tab === "barcodes" && <Barcodes view={view} productId={params.get("product") ?? undefined} />}
+      {tab === "reconcile" && <BarcodeReconciliation />}
       <AdjustDialog open={adjusting} onOpenChange={setAdjusting} />
     </>
   );

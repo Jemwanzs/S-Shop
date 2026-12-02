@@ -52,6 +52,15 @@ export function AdjustDialog({ open, onOpenChange, initial }: { open: boolean; o
   const results = useQuery({ queryKey: ["products", "adjust", term], queryFn: () => api<Paged<Product>>("/products", { query: { q: term, limit: 8 } }), enabled: open && !!term && !product });
   const current = product ?? initial ?? null;
   const tracked = !!current?.track_items;
+  // Roadmap 206: a shared-barcode product — the barcode the units are written off, returned or added under (optional).
+  const { branch } = useSession();
+  const [sharedCode, setSharedCode] = useState("");
+  const codes = useQuery({
+    queryKey: ["stock", "barcodes", current?.id],
+    queryFn: () => api<{ barcodes: { branch_id: string; barcode: string; available: number }[] }>(`/stock/barcodes/${current!.id}`),
+    enabled: open && !!current && !tracked,
+  });
+  const hereCodes = (codes.data?.barcodes ?? []).filter((r) => r.branch_id === branch?.id);
   const kinds = KINDS.filter(([k]) => (k === "write_off" ? can("stock.write_off") : can("stock.adjust")) && !(tracked && (k === "count" || k === "manual")));
 
   const reset = () => {
@@ -59,6 +68,7 @@ export function AdjustDialog({ open, onOpenChange, initial }: { open: boolean; o
     setQ("");
     setQty("");
     setBarcode("");
+    setSharedCode("");
     setReason("");
     setDirection(null);
   };
@@ -70,7 +80,7 @@ export function AdjustDialog({ open, onOpenChange, initial }: { open: boolean; o
           kind,
           counted_qty: kind === "count" ? parseInt(qty) : undefined,
           quantity: kind === "count" ? undefined : tracked ? 1 : parseInt(qty),
-          barcode: tracked ? barcode : undefined,
+          barcode: tracked ? barcode : kind !== "count" && sharedCode ? sharedCode : undefined,
           direction: other ? direction : undefined,
           reason,
         },
@@ -140,9 +150,19 @@ export function AdjustDialog({ open, onOpenChange, initial }: { open: boolean; o
               </div>
             </Field>
           ) : (
+            <>
             <Field label={kind === "count" ? "Counted quantity" : kind === "manual" ? "Change (use − to remove)" : "Quantity"}>
               <Input inputMode={kind === "manual" ? "text" : "numeric"} className="num" value={qty} onChange={(e) => setQty(e.target.value.replace(kind === "manual" ? /[^\d-]/g : /\D/g, ""))} />
             </Field>
+            {kind !== "count" && hereCodes.length > 0 && (
+              <Field label="Barcode" optional hint="The units affected are taken from (or added to) this barcode; leave empty when unknown">
+                <Select value={sharedCode} onChange={setSharedCode}>
+                  <option value="">{t("Not specified")}</option>
+                  {hereCodes.map((r) => <option key={r.barcode} value={r.barcode}>{r.barcode} · {count(r.available)} {t("available")}</option>)}
+                </Select>
+              </Field>
+            )}
+            </>
           )}
           {other ? (
             <Field label="Specify Adjustment Reason" hint={explained(reason) || !reason ? "Kept with the adjustment, shown to approvers and in the history" : "Explain what happened (at least 10 characters)"}>

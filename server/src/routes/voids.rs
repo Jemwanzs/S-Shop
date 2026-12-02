@@ -258,7 +258,9 @@ async fn apply(conn: &mut PgConnection, ctx: &Ctx, id: Uuid, approval: Option<Uu
         return Err(refused("Cannot delete this stock any more", "Less of it is available now than the request says. Reject it and ask again."));
     }
     // Deleting stock never takes a balance below zero, whatever the business allows for sales.
-    let m = Movement::new(branch, product, "receipt_reversal", -qty).item(item).reference("stock_void", id).notes(&reason);
+    // Roadmap 206: deleting received stock removes it from the barcode it was received under.
+    let code: Option<String> = sqlx::query_scalar("SELECT barcode FROM stock_movements WHERE id = $1").bind(movement).fetch_one(&mut *conn).await?;
+    let m = Movement::new(branch, product, "receipt_reversal", -qty).item(item).reference("stock_void", id).notes(&reason).barcode(code.as_deref());
     let (reversal, after) = inventory::apply(conn, ctx.tenant_id, Some(ctx.user_id), false, Check::Available, m).await?;
     let mut released = false;
     if let Some(item) = item {

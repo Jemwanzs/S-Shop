@@ -1180,9 +1180,18 @@ pub async fn on_approved(conn: &mut PgConnection, ctx: &Ctx, a: &ApprovalRow) ->
                 sqlx::query("UPDATE stock_items SET status = 'sold', updated_at = now() WHERE id = $1 AND tenant_id = $2").bind(i).bind(ctx.tenant_id).execute(&mut *conn).await?;
             }
         }
-        let m = Movement::new(*branch, *product, kind, *qty).item(*item).cost(*cost).price(Some(*price)).reference("sale_revision", sale_id).notes(&number).dated(*day);
         let check = if *qty < 0 { Check::Available } else { Check::None };
-        inventory::apply(conn, ctx.tenant_id, Some(ctx.user_id), *qty > 0 || s.stock.allow_negative, check, m).await?;
+        if item.is_none() && *qty > 0 {
+            // Roadmap 206: units taken off the sale go back under the barcodes they were sold under (at their branch).
+            for (code, n) in inventory::take_back(conn, ctx.tenant_id, "sale", sale_id, None, *product, *qty).await? {
+                let m = Movement::new(*branch, *product, kind, n).cost(*cost).price(Some(*price)).reference("sale_revision", sale_id).notes(&number).dated(*day).barcode(code.as_deref());
+                inventory::apply(conn, ctx.tenant_id, Some(ctx.user_id), true, check, m).await?;
+            }
+            continue;
+        }
+        let m = Movement::new(*branch, *product, kind, *qty).item(*item).cost(*cost).price(Some(*price)).reference("sale_revision", sale_id).notes(&number).dated(*day);
+        let applied = inventory::apply_full(conn, ctx.tenant_id, Some(ctx.user_id), *qty > 0 || s.stock.allow_negative, check, m).await?;
+        inventory::record_allocation(conn, ctx.tenant_id, "sale", sale_id, None, *product, &applied.parts).await?;
     }
     if !s.stock.allow_negative {
         let mut checked: Vec<Uuid> = Vec::new();

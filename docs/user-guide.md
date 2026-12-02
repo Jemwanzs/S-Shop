@@ -105,6 +105,7 @@ One master catalogue shared by all branches, with photos, pricing rules and your
 - Item barcodes stay concealed (****047) on screens, reports and exports; printing, reprinting, replacing and revealing them are permission-controlled and recorded
 - Filters — set, missing, zero, zero-or-missing and above zero prices (a price of 0 and no price stay different), and Missing product image; select products and deactivate them together, with approval when required
 - Inactive products stay out of the way: they never appear when receiving stock, counting, transferring, selling, ordering or searching — only under Products → Inactive or All; scanning one says it must be reactivated first, and its history stays
+- Stock per barcode: a product with several barcodes keeps each barcode's own quantity at every branch — received, sold, returned and transferred under that barcode, shown on the product page
 - Long product names shown in full, wrapping as the screen needs — or limited to one, two or three lines with the full name on hover or tap (Settings → Products → Product Name Appearance)
 - Your filters, search, page and scroll position are kept while you open and edit products — fix missing prices one after another without choosing the filters again
 - One product in every branch with its own price per branch where needed: a default price, a branch's own price, and a branch filter to see the catalogue of one branch or of all your branches
@@ -540,6 +541,13 @@ Stock, transfers, approvals, expenses, customers and reports for your branches.
 1. Settings → Stock → Stock settings → Enable stock taking. It is on unless you switch it off, and applies to every branch.
 2. Off hides the Stock take button. Past counts, balances and the audit trail are kept, and counts waiting for approval stay in Approvals.
 3. Receiving, transfers, adjustments and sales are not affected. Tap Save changes.
+
+#### Sell a product that has several barcodes
+
+1. Scan the barcode on the item. S'Shop sells it from that barcode's own stock at your branch.
+2. When that barcode has no units left, the scan is refused: Insufficient stock for this barcode. Other units of this product may be available under different barcodes — scan the barcode on another unit.
+3. Units of one product under different barcodes are grouped in the cart (for example 3 units · 2 barcodes); change or remove each barcode's line on its own.
+4. Returns, cancellations and corrected sales put the units back under the barcode they were sold under. See each barcode's stock under Products → (product) → Stock by barcode.
 
 #### Count stock (stock take)
 

@@ -61,6 +61,30 @@ stock receiving submissions* (on), *Block additional receiving for products pend
 *Allow users to notify assigned approvers* (on). Imports (opening stock from Excel) are approved as a batch and are not
 checked against single receipts.
 
+## Stock per barcode (roadmap 206)
+A product with several shared barcodes keeps a separate balance for **each barcode at each branch**
+(Tenant → Branch → Product → Barcode → Quantity); the product's stock at a branch is the sum of its barcodes plus any
+**unassigned** units. Unassigned units are those received before barcode tracking (existing stock is never spread
+across barcodes) or without a barcode; they sell under any of the product's barcodes, and a stock take by barcode assigns
+them. Everywhere stock moves, the barcode follows:
+
+| Where | What happens to barcode balances |
+|---|---|
+| Receive stock | Several barcodes: each its counted units; one barcode: all units; no barcode: unassigned |
+| Sale / credit sale / order (scanned) | The scanned barcode's own units, then unassigned units — never another barcode's; refused with *Insufficient stock for this barcode. Other units of this product may be available under different barcodes.* |
+| Sale without scanning | Unassigned units first, then the barcodes holding most (the barcodes used are recorded) |
+| Cancel, return, credit item return, exchange, approved Edit Sale | Units come back under the barcode they were sold under (the returned line's first), at their branch |
+| Transfer | Leaves under its barcodes and is received under the same barcodes at the destination (short / damaged units are written off) |
+| Stock take | Scanning counts each unit under the barcode read; on approval each barcode becomes its counted units, the rest of the total is unassigned |
+| Adjustments, write-offs | Optionally under a chosen barcode (*Barcode* field); otherwise unassigned units first |
+| Deleting a receipt line | Removed from the barcode it was received under |
+
+Checked on the server inside one transaction under the product's stock lock: no barcode goes negative and two tills
+cannot oversell one barcode. Approvals never post early (stock moves only when the request is approved). Product page →
+**Stock by barcode**: per branch, each barcode's received, sold, returned, transferred, other movements and available,
+with units on hand, under barcodes, unassigned and reserved; the clock icon opens that barcode's history. Stock →
+Movements shows each movement's barcode.
+
 ## Adjustments
 Types: Damaged · Lost · Write-off · Customer return (back to stock) · Returned to supplier · Recount (set exact
 quantity) · Manual correction (±) · **Others** (roadmap 171: last; *Added to stock* or *Removed from stock*, and

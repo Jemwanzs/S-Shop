@@ -445,6 +445,14 @@ export const DICT: Record<string, [string, string, string]> = {
   "Every receipt is recorded in the inventory ledger.": ["Kila upokeaji unarekodiwa kwenye leja ya hifadhi.", "Chaque réception est inscrite au registre d'inventaire.", "يُسجّل كل استلام في دفتر المخزون."],
   "First stock load when starting with S'Shop": ["Stoki ya kwanza unapoanza na S'Shop", "Premier chargement de stock dans S'Shop", "أول تحميل للمخزون عند البدء بـ S'Shop"],
   "Make it sellable with this stock": ["Iwezeshe kuuzwa na stoki hii", "La rendre vendable avec ce stock", "اجعله قابلًا للبيع بهذا المخزون"],
+  // Roadmap 206: barcode-level stock.
+  "Insufficient stock for this barcode": ["Stoki haitoshi kwa msimbopau huu", "Stock insuffisant pour ce code-barres", "المخزون غير كافٍ لهذا الباركود"],
+  "Other units of this product may be available under different barcodes.": ["Vipande vingine vya bidhaa hii vinaweza kupatikana chini ya misimbopau mingine.", "D'autres unités de ce produit peuvent être disponibles sous d'autres codes-barres.", "قد تتوفر وحدات أخرى من هذا المنتج تحت باركودات مختلفة."],
+  "Stock by barcode": ["Stoki kwa msimbopau", "Stock par code-barres", "المخزون حسب الباركود"],
+  "under barcodes": ["chini ya misimbopau", "sous codes-barres", "تحت الباركودات"],
+  "unassigned": ["haijapangiwa", "non attribuées", "غير مخصصة"],
+  "Unassigned units were received before barcode tracking or without a barcode. They can be sold under any of the product's barcodes; a stock take by barcode assigns them.": ["Vipande visivyopangiwa vilipokelewa kabla ya ufuatiliaji wa misimbopau au bila msimbopau. Vinaweza kuuzwa chini ya msimbopau wowote wa bidhaa; kuhesabu stoki kwa msimbopau huvipanga.", "Les unités non attribuées ont été reçues avant le suivi par code-barres ou sans code-barres. Elles peuvent être vendues sous n'importe quel code-barres du produit ; un inventaire par code-barres les attribue.", "الوحدات غير المخصصة استُلمت قبل تتبع الباركود أو دون باركود. يمكن بيعها تحت أي باركود للمنتج، ويخصصها جرد المخزون حسب الباركود."],
+  "Not specified": ["Haijabainishwa", "Non précisé", "غير محدد"],
   // Roadmap 205: Tenant Administrator approval override.
   "Allow Tenant Administrator Approval Override": ["Ruhusu Msimamizi Mkuu kupitisha idhini", "Autoriser le contournement d'approbation par l'administrateur", "السماح لمسؤول المستأجر بتجاوز الموافقة"],
   "Your own request — as Tenant Administrator you may approve it (recorded as a self-approval)": ["Ombi lako mwenyewe — kama Msimamizi Mkuu unaweza kuliidhinisha (linarekodiwa kama kujiidhinisha)", "Votre propre demande — en tant qu'administrateur, vous pouvez l'approuver (enregistrée comme auto-approbation)", "طلبك الخاص — بصفتك مسؤول المستأجر يمكنك اعتماده (يُسجَّل كاعتماد ذاتي)"],

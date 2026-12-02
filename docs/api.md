@@ -156,6 +156,11 @@ Any `/api/…` address without a route answers **404** `{"error":{"code":"not_fo
 | GET | `/api/stock` |
 | GET | `/api/stock/availability/{product_id}` |
 | POST | `/api/stock/receive` — roadmap 203: refused with 422 *Stock Receiving Pending Approval* (with the REQ- reference) when it repeats a receipt waiting for approval (see Stock Receiving Controls); `/api/stock/receive/batch` checks every line |
+| GET | `/api/stock/barcodes/{product_id}` — roadmap 206: per branch the person may see, each shared barcode's `received`, `sold`, `returned`, `transfers`, `other`, `available`, and per branch `on_hand`, `reserved`, `held_by_barcodes`, `unassigned` (`stock.view` or `products.view`) |
+| GET | `/api/stock/movements?barcode=` — roadmap 206: one shared barcode's history; every row carries its `barcode` |
+| GET | `/api/products/lookup` — roadmap 206: a scanned shared barcode → `barcode_stock` `{barcode, own, unassigned, available}` at the branch |
+| POST | `/api/sales` — roadmap 206: a line with a captured (`scan_source`) shared `barcode` sells that barcode's units; refused with 422 *Insufficient stock for this barcode* when short |
+| POST | `/api/stock/adjustments` `{…, barcode}` and `/api/stock/count` lines `{…, barcode_counts: {code: units}}` — roadmap 206: shared-barcode write-offs / returns under a barcode; stock takes counted per barcode |
 | GET | `/api/stock/receive/pending?product_id&branch_id&barcodes=a,b&quantity&reference&supplier_id` — roadmap 203: waiting receipts that meet this one → `items` [`id`, `reference`, `kind` barcode/duplicate/additional, `blocking`, product, masked `barcodes`, branch, `quantity`, `delivery_note`, `submitted_by`, `submitted_at`, `level`, `levels`, `approvers` (requester / approvers / auditors only), `may_view`], `controls`, `title`, `message` (`stock.add`) |
 | POST | `/api/stock/receive/pending/{approval_id}/notify` — roadmap 203: reminds the people who may decide the current step (once every 10 minutes per request and person; audited); refused when the business switched it off |
 | POST | `/api/stock/receive/batch` — roadmap 153: `{branch_id, supplier_id, reference, date_received, lines: [{product_id, quantity, barcode, barcode_source}] (≤ 200, each product once)}`: one transaction; → `received`, `pending_approval`, `units_received`, `lines` |

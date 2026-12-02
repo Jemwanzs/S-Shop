@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { CheckCircle2, Minus, Pencil, Plus, ShieldCheck, Smartphone, Trash2, X } from "lucide-react";
 import { toast } from "@/lib/toast";
@@ -54,13 +54,27 @@ export function CartLines({ lines, onEdit, onRemove, saleDate, onQuantity, lineM
   const s = profile!.settings;
   const net = lines.reduce((a, l) => a + lineTotal(l), 0);
   const earned = net >= toNum(s.loyalty.min_spend) ? salePoints(lines, s).perLine : new Map<string, number>();
+  // Roadmap 206: a product scanned under several shared barcodes stays together: one heading with the total, then a
+  // line per barcode (each adjusted or removed on its own).
+  const order = [...new Set(lines.map((l) => l.product.id))];
+  const grouped = [...lines].sort((a, b) => order.indexOf(a.product.id) - order.indexOf(b.product.id));
+  const byBarcode = (id: string) => grouped.filter((l) => l.product.id === id && !l.product.track_items && !!l.barcode);
   return (
     <ul className="divide-y">
-      {lines.map((l) => {
+      {grouped.map((l) => {
         const disc = marked(l) - l.unitPrice;
         const pts = earned.get(l.key) ?? 0;
+        const group = byBarcode(l.product.id);
+        const head = group.length > 1 && group[0].key === l.key;
         return (
-          <li key={l.key} className="flex gap-3 py-3">
+          <Fragment key={l.key}>
+          {head && (
+            <li className="flex items-baseline justify-between gap-2 pt-3 text-xs text-muted-foreground" data-testid="barcode-group">
+              <ProductName name={l.product.name} className="font-medium text-foreground" />
+              <span className="num shrink-0">{count(group.reduce((a, g) => a + g.quantity, 0))} {tr("units")} · {group.length} {tr("barcodes")}</span>
+            </li>
+          )}
+          <li className="flex gap-3 py-3">
             <div className="min-w-0 flex-1">
               <ProductName as="div" name={l.product.name} className="font-medium" />
               <div className="num text-xs text-muted-foreground">
@@ -89,6 +103,7 @@ export function CartLines({ lines, onEdit, onRemove, saleDate, onQuantity, lineM
               </span>
             </div>
           </li>
+          </Fragment>
         );
       })}
     </ul>

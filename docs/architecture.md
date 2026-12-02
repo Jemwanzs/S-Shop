@@ -1,6 +1,6 @@
 # Architecture
 
-*Checked against the code on 2026-11-04 (migrations 0001–0063). Update this page when a component, table, integration
+*Checked against the code on 2026-11-04 (migrations 0001–0064). Update this page when a component, table, integration
 or security rule changes.*
 
 ## Overview
@@ -103,6 +103,17 @@ stock_movements (append-only)            stock_levels (projection, locked per up
 3. inserts the movement;
 4. updates `on_hand`.
 
+**Barcode-level stock (roadmap 206).** A shared-barcode product keeps a balance per barcode and branch in
+`barcode_levels` (never negative), updated by `inventory::apply_full` under the same `stock_levels` row lock, so two
+tills cannot oversell one barcode. Each movement row may carry its `barcode`; a change spread over barcodes is written
+as several rows that add up to it. Units not assigned to a barcode (all stock from before roadmap 206, stock received
+without a barcode) are `on_hand − Σ barcode_levels`. Removing under a barcode takes that barcode's units, then
+unassigned units — never another barcode's (`Insufficient stock for this barcode…`); removing without one takes
+unassigned units first, then the barcodes holding most. `stock_barcode_allocations` remembers which barcodes left for a
+sale line or a transfer, so reversals (`inventory::take_back`: cancellations, returns, approved sale edits, transfer
+receipts) put the units back under the same barcodes. `inventory::set_counts` applies a stock take counted per barcode.
+Individually tracked items (`stock_items`) are unchanged.
+
 Movement kinds: `opening, received, sale, order_completion, transfer_out, transfer_in, customer_return, sale_reversal,
 supplier_return, damage, loss, write_off, adjustment, count_variance`. Individually tracked units live in
 `stock_items` (`in_stock → reserved/in_transit → sold/written_off/…`), with barcode history in
@@ -115,7 +126,7 @@ supplier_return, damage, loss, write_off, adjustment, count_variance`. Individua
 | Businesses & access | `tenant_accounts`, `tenants`, `tenant_slug_history`, `branches`, `roles`, `users`, `user_branches`, `access_requests`, `support_sessions`, `platform_settings` |
 | Sign-in & sessions | `user_sessions`, `auth_tokens`, `trusted_devices`, `passkeys`, `passkey_challenges` |
 | Catalogue | `products`, `product_branches`, `product_photos`, `product_fields`, `categories`, `suppliers`, `barcode_registry` |
-| Inventory | `stock_levels`, `stock_movements`, `stock_items`, `stock_item_barcode_history`, `stock_adjustments`, `transfers`, `transfer_items` |
+| Inventory | `stock_levels`, `stock_movements` (+ `barcode`), `barcode_levels`, `stock_barcode_allocations`, `stock_items`, `stock_item_barcode_history`, `stock_adjustments` (+ `shared_barcode`, `barcode_counts`), `transfers`, `transfer_items` |
 | Sales | `sales`, `sale_items`, `payments`, `pending_sales`, `mpesa_accounts`, `mpesa_requests`, `credit_sales`, `sale_returns`, `sale_return_items`, `sale_owner_changes`, `receipts`, `receipt_assets` |
 | Orders | `orders`, `order_items`, `order_events`, `portal_otps` |
 | Customers & loyalty | `customers`, `customer_fields`, `referrals`, `loyalty_ledger`, `award_periods`, `award_winners` |

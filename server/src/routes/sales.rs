@@ -345,6 +345,8 @@ struct PreparedLine {
     stock_item_id: Option<Uuid>,
     barcode: Option<String>,
     scan_source: Option<String>,
+    /// Roadmap 206: the shared barcode captured at the till (one of the product's barcodes) — its units are sold.
+    stock_barcode: Option<String>,
     quantity: i32,
     marked_price: Decimal,
     unit_price: Decimal,
@@ -481,11 +483,17 @@ async fn prepare_lines(
             }
         }
 
+        // Roadmap 206: a shared barcode scanned (or typed) at the till sells from that barcode's own units.
+        let stock_barcode = match (&barcode, &scan_source) {
+            (Some(code), Some(_)) if !p.track_items && super::catalog::is_product_barcode(&mut *conn, ctx.tenant_id, l.product_id, code).await? => Some(code.clone()),
+            _ => None,
+        };
         let line_total = round2(l.unit_price * Decimal::from(l.quantity));
         lines.push(PreparedLine {
             product_id: l.product_id,
             stock_item_id,
             barcode,
+            stock_barcode,
             scan_source: if controlled { scan_source } else { None },
             quantity: l.quantity,
             marked_price,
@@ -849,14 +857,18 @@ pub async fn record_sale(conn: &mut PgConnection, ctx: &Ctx, s: &TenantSettings,
                 .execute(&mut *conn)
                 .await?;
         }
+        // Roadmap 206: a shared barcode scanned (or typed) at the till sells from that barcode's units at this branch.
+        let scanned = l.stock_barcode.as_deref();
         let m = Movement::new(input.branch_id, l.product_id, kind, -l.quantity)
             .item(l.stock_item_id)
             .cost(l.unit_cost)
             .price(Some(l.unit_price))
             .reference("sale", sale_id)
             .notes(&receipt_no)
-            .dated(day);
-        inventory::apply(conn, ctx.tenant_id, Some(ctx.user_id), s.stock.allow_negative, Check::Available, m).await?;
+            .dated(day)
+            .barcode(scanned);
+        let applied = inventory::apply_full(conn, ctx.tenant_id, Some(ctx.user_id), s.stock.allow_negative, Check::Available, m).await?;
+        inventory::record_allocation(conn, ctx.tenant_id, "sale", sale_id, Some(line_id), l.product_id, &applied.parts).await?;
         if let Some(d) = day {
             match backdated_products.iter_mut().find(|(p, _)| *p == l.product_id) {
                 Some((_, earliest)) => *earliest = (*earliest).min(d),
@@ -1925,13 +1937,18 @@ pub(crate) async fn execute_return(conn: &mut PgConnection, ctx: &Ctx, sale_id: 
             }
             let mk = if kind == "cancellation" { "sale_reversal" } else { "customer_return" };
             let note = if kind == "recall" { format!("Credit sale recall {return_no} — {}", head.receipt_no) } else { return_no.clone() };
-            let m = Movement::new(head.branch_id, product_id, mk, l.quantity)
-                .item(item_id)
-                .cost(unit_cost)
-                .price(Some(unit_price))
-                .reference("sale_return", return_id)
-                .notes(&note);
-            inventory::apply(conn, ctx.tenant_id, Some(ctx.user_id), true, Check::None, m).await?;
+            // Roadmap 206: units come back under the barcodes they were sold under (this line's first).
+            let parts = if item_id.is_some() { vec![(None, l.quantity)] } else { inventory::take_back(conn, ctx.tenant_id, "sale", sale_id, Some(l.sale_item_id), product_id, l.quantity).await? };
+            for (code, n) in &parts {
+                let m = Movement::new(head.branch_id, product_id, mk, *n)
+                    .item(item_id)
+                    .cost(unit_cost)
+                    .price(Some(unit_price))
+                    .reference("sale_return", return_id)
+                    .notes(&note)
+                    .barcode(code.as_deref());
+                inventory::apply(conn, ctx.tenant_id, Some(ctx.user_id), true, Check::None, m).await?;
+            }
         }
     }
 

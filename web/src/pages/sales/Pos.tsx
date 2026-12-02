@@ -39,6 +39,8 @@ const newRef = () => crypto.randomUUID();
 interface Lookup {
   /** Roadmap 173: the scanned code is one of the product's barcodes. */
   barcode_match?: boolean;
+  /** Roadmap 206: what this shared barcode can supply here (its own units plus unassigned units). */
+  barcode_stock?: { barcode: string; own: number; unassigned: number; available: number } | null;
   product: Product;
   stock_item: { barcode: string; branch_name: string; status: string; in_current_branch: boolean } | null;
   other_branches: { branch_id: string; branch_name: string; available: number }[];
@@ -148,7 +150,11 @@ export default function Pos() {
     if (qtyLockedAtTill) return 1;
     if (s.stock.allow_negative) return null;
     const available = products.data?.find((x) => x.id === l.product.id)?.available ?? l.product.available;
-    return Math.max(l.quantity, available - cart.lines.filter((o) => o.product.id === l.product.id && o.key !== l.key).reduce((a, o) => a + o.quantity, 0));
+    const byProduct = available - cart.lines.filter((o) => o.product.id === l.product.id && o.key !== l.key).reduce((a, o) => a + o.quantity, 0);
+    // Roadmap 206: a line scanned under a shared barcode holds at most what that barcode can supply.
+    const byBarcode = l.barcodeAvailable == null ? Infinity
+      : l.barcodeAvailable - cart.lines.filter((o) => o.product.id === l.product.id && o.barcode === l.barcode && o.key !== l.key).reduce((a, o) => a + o.quantity, 0);
+    return Math.max(l.quantity, Math.min(byProduct, byBarcode));
   };
   const setLineQuantity = (key: string, quantity: number) => {
     const l = cartRef.current.lines.find((x) => x.key === key);
@@ -228,13 +234,23 @@ export default function Pos() {
     // The product barcode clears it at the counter (Require barcode clearance).
     // A typed product barcode still finds the product, but clears it only where typing is allowed.
     const cleared = ownBarcode && !(source === "manual" && !typingAllowed && s.sales.require_barcode_clearance) ? code : undefined;
-    // Quantity entry locked at the till: the server takes one unit per line, so each scan is its own line.
-    const same = qtyLockedAtTill ? undefined : lines.find((l) => l.product.id === p.id && !l.product.track_items && l.unitPrice === toNum(p.marked_price) && !l.saleDate);
+    // Roadmap 206: a shared barcode sells only its own units here (plus units not assigned to any barcode), never
+    // another barcode's units, even when the product has stock under other barcodes.
+    const barcodeAvailable = cleared ? r.barcode_stock?.available : undefined;
+    if (barcodeAvailable != null && !s.stock.allow_negative) {
+      const forCode = lines.filter((l) => l.product.id === p.id && l.barcode === code).reduce((a, l) => a + l.quantity, 0);
+      if (forCode + 1 > barcodeAvailable) {
+        return { tone: "error", title: translate("Insufficient stock for this barcode"), detail: `${code} · ${forCode} / ${barcodeAvailable} — ${translate("Other units of this product may be available under different barcodes.")}` };
+      }
+    }
+    // Quantity entry locked at the till: the server takes one unit per line, so each scan is its own line. Roadmap 206:
+    // one line per barcode (the cart groups them under the product).
+    const same = qtyLockedAtTill ? undefined : lines.find((l) => l.product.id === p.id && !l.product.track_items && l.unitPrice === toNum(p.marked_price) && !l.saleDate && (l.barcode ?? undefined) === cleared);
     const lineKey = same?.key ?? newRef();
     changeLines((all) =>
       same
-        ? all.map((l) => (l.key === same.key ? { ...l, quantity: l.quantity + 1, barcode: l.barcode ?? cleared, barcodeSource: l.barcode ? l.barcodeSource : cleared ? source : undefined } : l))
-        : [...all, { key: lineKey, product: p, quantity: 1, unitPrice: toNum(p.marked_price), barcode: cleared, barcodeSource: cleared ? source : undefined }],
+        ? all.map((l) => (l.key === same.key ? { ...l, quantity: l.quantity + 1, barcode: l.barcode ?? cleared, barcodeSource: l.barcode ? l.barcodeSource : cleared ? source : undefined, barcodeAvailable: cleared ? barcodeAvailable : l.barcodeAvailable } : l))
+        : [...all, { key: lineKey, product: p, quantity: 1, unitPrice: toNum(p.marked_price), barcode: cleared, barcodeSource: cleared ? source : undefined, barcodeAvailable }],
     );
     setLastScanned(lineKey);
     return { tone: "success", title: `${p.name} added · Qty ${already + 1}` };

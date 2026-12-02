@@ -21,7 +21,7 @@ import { UNIQUE_AGAIN } from "@/lib/scan";
 import type { ScanCountLine } from "@/components/ScanCounter";
 import { ProductName } from "@/components/ProductName";
 
-interface Lookup { product: Product; stock_item: { barcode: string; branch_name: string; status: string; in_current_branch: boolean } | null }
+interface Lookup { product: Product; stock_item: { barcode: string; branch_name: string; status: string; in_current_branch: boolean } | null; barcode_match?: boolean }
 /** The stock-take session, kept on this device per branch until submitted or cleared (roadmap 98): counted
  * quantities, products identified by barcode, and the unit barcodes found for individually tracked products. */
 interface CountSession {
@@ -32,6 +32,8 @@ interface CountSession {
   codes?: Record<string, string>;
   /** Roadmap 153: labels read that do not belong in this count — never counted, listed for checking. */
   flags?: { code: string; title: string; detail?: string }[];
+  /** Roadmap 206: shared-barcode products — units scanned under each of the product's barcodes. */
+  byCode?: Record<string, Record<string, number>>;
 }
 const empty: CountSession = { counts: {}, scanned: [], units: {} };
 interface Compare { expected: number; found: number; missing: string[]; unexpected: { barcode: string; kind: string; product?: string; status?: string; branch?: string }[] }
@@ -117,6 +119,8 @@ function StockTake() {
       counts: { ...s.counts, [p.id]: String(next) },
       scanned: s.scanned.includes(p.id) ? s.scanned : [...s.scanned, p.id],
       codes: { ...s.codes, [p.id]: code },
+      // Roadmap 206: each scan also counts one unit under the barcode read (when it is one of the product's barcodes).
+      byCode: r.barcode_match ? { ...s.byCode, [p.id]: { ...(s.byCode?.[p.id] ?? {}), [code]: (s.byCode?.[p.id]?.[code] ?? 0) + 1 } } : s.byCode,
     }));
     setLastScanned(p.id);
     return { tone: "success", title: `${p.name} · counted ${next}` };
@@ -147,7 +151,12 @@ function StockTake() {
       body: {
         reason,
         lines: [
-          ...entered.map(([product_id, v]) => ({ product_id, counted: parseInt(v), scanned: session.scanned.includes(product_id) })),
+          ...entered.map(([product_id, v]) => {
+            // Roadmap 206: units counted per barcode (only while they fit the total counted; the rest is unassigned).
+            const per = session.byCode?.[product_id];
+            const sum = per ? Object.values(per).reduce((a, n) => a + n, 0) : 0;
+            return { product_id, counted: parseInt(v), scanned: session.scanned.includes(product_id), barcode_counts: per && sum > 0 && sum <= parseInt(v) ? per : undefined };
+          }),
           ...unitLines.map(([product_id, units]) => ({ product_id, barcodes: units })),
         ],
       },

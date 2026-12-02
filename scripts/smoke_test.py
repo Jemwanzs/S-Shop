@@ -6824,6 +6824,104 @@ check("an ordinary approver never decides two levels", True)
 call("POST", f"/approvals/{c7['approval_id']}/reject", {"comments": "clean-up", "level": 2})
 call("PUT", "/settings/workflows/sale.cancel", {"enabled": False, "levels": [{"approver_type": "admin"}], "min_amount": None, "conditions": {}})
 
+step("Roadmap 206: barcode-level stock for shared barcodes")
+import concurrent.futures as _cf
+SHORT206 = "Insufficient stock for this barcode"
+_s206 = call("GET", "/settings")["settings"]
+_pm206 = [dict(m_, enabled=True) if m_["key"] in ("cash", "credit") else m_ for m_ in _s206["sales"]["payment_methods"]]
+call("PUT", "/settings", {**_s206, "sales": {**_s206["sales"], "payment_methods": _pm206, "quantity_entry": "editable"}, "stock": {**_s206["stock"], "allow_negative": False}})
+for w_ in ("stock.add", "sale.cancel", "sale.return", "stock.transfer", "stock.adjust"):
+    call("PUT", f"/settings/workflows/{w_}", {"enabled": False, "levels": [{"approver_type": "admin"}], "min_amount": None, "conditions": {}})
+c001, c002, c003 = (f"206{suffix}{n}" for n in ("001", "002", "003"))
+pa = call("POST", "/products", {"name": f"Product A206 {suffix}", "marked_price": 1000, "barcode": c001})["result"]["id"]
+for c_ in (c002, c003):
+    call("POST", f"/products/{pa}/barcodes", {"barcode": c_})
+call("POST", "/stock/receive", {"product_id": pa, "quantity": 7, "barcodes": [c001, c002, c003], "barcode_counts": {c001: 1, c002: 2, c003: 4}})
+def bars206(branch=None):
+    d_ = call("GET", f"/stock/barcodes/{pa}")
+    return {r_["barcode"]: r_["available"] for r_ in d_["barcodes"] if r_["branch_id"] == (branch or BRANCH)}
+def here206(branch=None):
+    return next((b_ for b_ in call("GET", f"/stock/barcodes/{pa}")["branches"] if b_["branch_id"] == (branch or BRANCH)), {})
+check("received under three barcodes: 1 + 2 + 4 = 7, nothing unassigned", bars206() == {c001: 1, c002: 2, c003: 4} and here206()["on_hand"] == 7 and here206()["unassigned"] == 0, (bars206(), here206()))
+look = call("GET", f"/products/lookup?code={c002}&for_sale=true")
+check("scanning a barcode shows that barcode's own units", look["barcode_stock"]["available"] == 2 and look["barcode_stock"]["own"] == 2, look.get("barcode_stock"))
+def sell206(lines, expect=200, token=None, method="cash"):
+    return call("POST", "/sales", {"items": [{"product_id": pa, "quantity": q_, "unit_price": 1000, "barcode": c_, "scan_source": "scanner"} for c_, q_ in lines],
+                                   "payment": {"method": method}, "client_ref": str(uuid.uuid4())}, token=token, expect=expect)
+r = sell206([(c002, 3)], expect=422)
+check("three units under Barcode 002 (two available) are refused with the barcode message", r["error"]["title"] == SHORT206 and "different barcodes" in r["error"]["message"], r)
+s206 = sell206([(c002, 2)])
+r = sell206([(c002, 1)], expect=422)
+check("a third scan of Barcode 002 is refused…", r["error"]["title"] == SHORT206, r)
+check("…while the other five units stay available", bars206() == {c001: 1, c002: 0, c003: 4} and here206()["on_hand"] == 5, bars206())
+mix = sell206([(c001, 1), (c003, 3)])
+check("several barcodes of one product in one sale, each from its own units", bars206() == {c001: 0, c002: 0, c003: 1} and here206()["on_hand"] == 1, bars206())
+r = sell206([(c001, 1)], expect=422)
+check("Barcode 001 cannot sell a second unit (Barcode 003 is never used for it)", r["error"]["title"] == SHORT206 and bars206()[c003] == 1, r)
+# Reversals restore the barcodes the units were sold under.
+call("POST", f"/sales/{s206['sale']['id']}/cancel", {"reason": "Customer changed mind"})
+check("cancelled: Barcode 002 gets its two units back", bars206() == {c001: 0, c002: 2, c003: 1}, bars206())
+line003 = next(i_["id"] for i_ in mix["items"] if i_["quantity"] == 3)
+call("POST", f"/sales/{mix['sale']['id']}/return", {"items": [{"sale_item_id": line003, "quantity": 1}], "reason": "Returned", "restock": True})
+check("a returned unit goes back under the barcode of its line (003)", bars206() == {c001: 0, c002: 2, c003: 2} and here206()["on_hand"] == 4, bars206())
+# Product-level and barcode-level stock reconcile with the ledger.
+mv = call("GET", f"/stock/movements?product_id={pa}&period=today&limit=100")["items"]
+by_code = {}
+for m_ in mv:
+    if m_["barcode"]:
+        by_code[m_["barcode"]] = by_code.get(m_["barcode"], 0) + m_["quantity"]
+check("the ledger rows per barcode add up to each barcode's balance and to the product", {k: v for k, v in by_code.items()} == bars206()
+      and sum(m_["quantity"] for m_ in mv) == here206()["on_hand"], (by_code, bars206()))
+check("one barcode's history", all(m_["barcode"] == c002 for m_ in call("GET", f"/stock/movements?product_id={pa}&barcode={c002}&period=today")["items"]))
+# Transfers keep barcode identity: received at the destination under the barcodes that left.
+tr206 = call("POST", "/transfers", {"to_branch_id": b2, "items": [{"product_id": pa, "quantity": 3}], "submit": True})
+call("POST", f"/transfers/{tr206['id']}/dispatch")
+call("POST", f"/transfers/{tr206['id']}/receive", branch=b2)
+src, dst = bars206(), bars206(b2)
+check("a transfer moves the units with their barcodes (here 2 × 002 and 1 × 003 → the same at the destination)", sum(dst.values()) == 3
+      and all(src.get(k, 0) + v == {c001: 0, c002: 2, c003: 2}[k] for k, v in dst.items()), (src, dst))
+# Branches are separate: the destination's 002 units are not sellable at the source.
+r = sell206([(c002, 1)] if src.get(c002, 0) == 0 else [(c002, src[c002] + 1)], expect=422)
+check("a branch never sells another branch's barcode units", r["error"]["title"] == SHORT206, r)
+# Concurrent sales cannot oversell one barcode.
+call("POST", "/stock/receive", {"product_id": pa, "quantity": 2, "barcodes": [c001], "barcode_counts": {c001: 2}})
+def race206(_):
+    try:
+        return call("POST", "/sales", {"items": [{"product_id": pa, "quantity": 2, "unit_price": 1000, "barcode": c001, "scan_source": "scanner"}],
+                                       "payment": {"method": "cash"}, "client_ref": str(uuid.uuid4())})
+    except AssertionError as e:
+        return {"error": str(e)}
+with _cf.ThreadPoolExecutor(2) as ex:
+    races = list(ex.map(race206, range(2)))
+check("two simultaneous sales of the same barcode: one succeeds, the other is refused", sum(1 for x_ in races if "sale" in x_) == 1
+      and bars206()[c001] == 0, [str(x_)[:80] for x_ in races])
+# Units received before barcode tracking (unassigned) still sell under any of the product's barcodes.
+call("POST", "/stock/receive", {"product_id": pa, "quantity": 3})
+check("stock without a barcode is unassigned", here206()["unassigned"] == 3)
+sell206([(c001, 2)])
+check("a scanned barcode with no units of its own sells unassigned units (never another barcode's)", here206()["unassigned"] == 1 and bars206()[c001] == 0, (here206(), bars206()))
+# A stock take per barcode sets each barcode and leaves the rest unassigned.
+total_now = here206()["on_hand"]
+call("POST", "/stock/count", {"lines": [{"product_id": pa, "counted": total_now, "scanned": True, "barcode_counts": {c001: 1}}], "reason": "Barcode stock take"})
+check("counting per barcode re-assigns units without changing the total", here206()["on_hand"] == total_now and bars206()[c001] == 1
+      and bars206()[c002] == 0 and bars206()[c003] == 0 and here206()["unassigned"] == total_now - 1, (here206(), bars206()))
+# A write-off under a named barcode.
+call("POST", "/stock/adjustments", {"product_id": pa, "kind": "damage", "quantity": 1, "barcode": c001, "reason": "Broken bottle"})
+check("a write-off under a barcode takes that barcode's unit", bars206()[c001] == 0)
+# An approved sale edit that takes units off the sale puts them back under the barcode they were sold under.
+before206 = bars206().get(c002, 0)
+call("POST", "/stock/receive", {"product_id": pa, "quantity": 2, "barcodes": [c002], "barcode_counts": {c002: 2}})
+se206 = sell206([(c002, 2)])["sale"]["id"]
+ed206 = call("GET", f"/sales/{se206}/edit")
+prop206 = {"sale_date": ed206["sale_date"], "sale_time": ed206["sale_time"], "branch_id": ed206["branch_id"], "customer_id": None, "owner_id": ed206["owner_id"],
+           "notes": ed206["notes"], "due_date": None,
+           "lines": [{"sale_item_id": l_["sale_item_id"], "product_id": l_["product_id"], "quantity": 1, "unit_price": l_["unit_price"]} for l_ in ed206["lines"]],
+           "payments": [({"key": g_["key"]} if g_["locked"] else {}) | {"method": g_["method"], "amount": 1000, "reference": g_["reference"]} for g_ in ed206["payments"]]}
+sub206 = call("POST", f"/sales/{se206}/edit", {"proposal": prop206, "reason": "Only one bottle taken", "revision": ed206["revision"]})
+call("POST", f"/approvals/{sub206['approval_id']}/approve", {"comments": "ok"})
+check("approved sale edit: the unit taken off returns under Barcode 002", bars206().get(c002, 0) == before206 + 1, (before206, bars206()))
+call("PUT", "/settings", {**call("GET", "/settings")["settings"], "sales": _s206["sales"], "stock": _s206["stock"]})
+
 step("Roadmap 47: duplicate submissions refused by the server")
 dup_body = {"name": f"Dup {suffix}"}
 first_ = call("POST", "/categories", dup_body, repeat=True)

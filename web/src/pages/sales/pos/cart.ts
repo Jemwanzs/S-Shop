@@ -17,6 +17,8 @@ export interface CartLine {
   barcodeSource?: ScanSource;
   /** Roadmap 115: this line's own sale date (yyyy-mm-dd); unset = the sale's date. */
   saleDate?: string;
+  /** Roadmap 206: units the scanned shared barcode can supply at this branch (its own plus unassigned units). */
+  barcodeAvailable?: number;
 }
 
 // Roadmap 131: a product without a selling price has no marked price to discount from — the typed price is its price.

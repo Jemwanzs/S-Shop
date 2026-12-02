@@ -19,6 +19,7 @@ import { PhotoGallery } from "@/components/PhotoGallery";
 import { CustomFieldValues } from "@/components/CustomFields";
 import { t } from "@/lib/i18n";
 import { ProductBarcodeLabels, SharedBarcodeLabel } from "@/components/ItemBarcodes";
+import { BarcodeStock } from "./BarcodeStock";
 
 interface Detail {
   product: Product;
@@ -194,7 +195,7 @@ export default function ProductDetail() {
                     <li key={m.id} className="flex items-center gap-3 py-2.5">
                       <div className="min-w-0 flex-1">
                         <div className="font-medium">{titleCase(m.kind)}{m.barcode && <span className="num text-muted-foreground"> · {m.barcode}</span>}</div>
-                        <div className="truncate text-xs text-muted-foreground">{dateTime(m.created_at)} · {m.branch_name} · {m.user_name}{m.notes && ` · ${m.notes}`}</div>
+                        <div className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{dateTime(m.created_at)} · {m.branch_name} · {m.user_name}{m.notes && ` · ${m.notes}`}</div>
                       </div>
                       <span className={cn("num font-semibold", m.quantity > 0 ? "text-success" : "text-destructive")}>{signed(m.quantity)}</span>
                     </li>
@@ -231,6 +232,7 @@ export default function ProductDetail() {
               ))}
             </ul>
           </Section>
+          {(can("stock.view") || can("products.view")) && <BarcodeStock productId={p.id} />}
           <Section title="Details">
             <KV label="Status">{p.is_active ? <Pill tone="success">{t("Active")}</Pill> : <Pill tone="danger">{t("Inactive")}</Pill>}</KV>
             {p.max_discount !== null && <KV label="Max discount"><span className="num">{money(p.max_discount)}</span></KV>}

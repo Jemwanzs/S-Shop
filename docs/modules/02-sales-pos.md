@@ -69,6 +69,14 @@ A compact 50 mm digital receipt, issued once and stored (never changes), with up
 exchanges; PDF, print, image, email (PDF attached), WhatsApp and a secure link — see
 [module 26](26-receipts-and-reconciliation.md).
 
+## Shared barcodes at the till (roadmap 206)
+Scanning a product's shared barcode sells from **that barcode's units at this branch** (plus unassigned units). Once
+they are used up, further scans of it are refused — *Insufficient stock for this barcode. Other units of this product may
+be available under different barcodes.* — even while the product has stock under its other barcodes; the + button stops
+there too. Each barcode is its own cart line; a product scanned under several barcodes is grouped under one heading
+(*n units · m barcodes*), each barcode's line adjusted or removed on its own. The sale keeps the barcode of every line,
+so returns and corrections put units back under it. The server checks everything again when the sale is completed.
+
 ## Returns & cancellations
 From the sale page (needs `sales.return` / `sales.cancel`; optionally approval-gated by amount):
 - **Return items** — choose quantities, *return to stock* on/off (off for damaged goods), refund method.

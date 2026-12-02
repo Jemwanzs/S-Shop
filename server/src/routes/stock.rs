@@ -39,6 +39,7 @@ pub fn routes() -> Router<AppState> {
         .route("/stock/count/compare", post(count_compare))
         .route("/stock/count/pending", get(count_pending))
         .route("/stock/receive/pending", get(receive_pending))
+        .route("/stock/barcodes/{product_id}", get(barcode_stock))
         .route("/stock/receive/pending/{id}/notify", post(receive_pending_notify))
         .route("/stock/position", get(position))
 }
@@ -628,10 +629,21 @@ async fn execute_receipt(conn: &mut PgConnection, ctx: &Ctx, b: &ReceiveBody, ap
             level = Some(inventory::apply(conn, ctx.tenant_id, Some(ctx.user_id), true, Check::None, m).await?.1);
         }
     } else {
-        let mut m = Movement::new(branch, b.product_id, kind, b.quantity).cost(b.cost_price).price(marked).notes(&notes);
-        m.supplier_id = b.supplier_id;
-        m.occurred_on = b.date_received;
-        level = Some(inventory::apply(conn, ctx.tenant_id, Some(ctx.user_id), true, Check::None, m).await?.1);
+        // Roadmap 206: shared barcodes received are held under each barcode at this branch (several barcodes: their
+        // counts; one barcode: all the units). Without a barcode the units are unassigned.
+        let split: Vec<(Option<&str>, i32)> = if !b.barcode_counts.is_empty() {
+            b.barcode_counts.iter().filter(|(_, n)| **n > 0).map(|(c, n)| (Some(c.as_str()), *n)).collect()
+        } else if b.barcodes.len() == 1 {
+            vec![(Some(b.barcodes[0].as_str()), b.quantity)]
+        } else {
+            vec![(None, b.quantity)]
+        };
+        for (code, n) in split {
+            let mut m = Movement::new(branch, b.product_id, kind, n).cost(b.cost_price).price(marked).notes(&notes).barcode(code);
+            m.supplier_id = b.supplier_id;
+            m.occurred_on = b.date_received;
+            level = Some(inventory::apply(conn, ctx.tenant_id, Some(ctx.user_id), true, Check::None, m).await?.1);
+        }
     }
     let level = level.expect("at least one movement");
 
@@ -686,6 +698,8 @@ struct MovementQuery {
     branch_id: Option<Uuid>,
     product_id: Option<Uuid>,
     kind: Option<String>,
+    /// Roadmap 206: one shared barcode's history.
+    barcode: Option<String>,
     #[serde(flatten)]
     period: Period,
     #[serde(flatten)]
@@ -698,7 +712,7 @@ async fn movements(State(state): State<AppState>, ctx: Ctx, Query(q): Query<Move
     let (from, to) = q.period.resolve(ctx.today(), "month");
     let mut rows: Vec<Counted<MovementRow>> = sqlx::query_as(
         "SELECT COUNT(*) OVER() AS total_count, m.id, m.created_at, m.business_date, m.occurred_on, b.name AS branch_name, m.product_id,
-                p.name AS product_name, m.kind, m.quantity, m.unit_cost, m.unit_price, mask_item(si.barcode) AS barcode, m.ref_type, m.ref_id,
+                p.name AS product_name, m.kind, m.quantity, m.unit_cost, m.unit_price, COALESCE(mask_item(si.barcode), m.barcode) AS barcode, m.ref_type, m.ref_id,
                 m.notes, u.name AS user_name,
                 (SELECT v.status FROM stock_voids v WHERE v.movement_id = m.id ORDER BY v.created_at DESC LIMIT 1) AS void_status,
                 COALESCE((SELECT SUM(v.quantity) FROM stock_voids v WHERE v.movement_id = m.id AND v.status = 'completed'), 0)::int AS reversed_qty
@@ -707,6 +721,7 @@ async fn movements(State(state): State<AppState>, ctx: Ctx, Query(q): Query<Move
          LEFT JOIN stock_items si ON si.id = m.stock_item_id LEFT JOIN users u ON u.id = m.user_id
          WHERE m.tenant_id = $1 AND m.branch_id = ANY($2) AND m.business_date BETWEEN $3 AND $4
            AND ($5::uuid IS NULL OR m.product_id = $5) AND ($6::text IS NULL OR m.kind = $6)
+           AND ($9::text IS NULL OR m.barcode = $9)
          ORDER BY m.created_at DESC LIMIT $7 OFFSET $8",
     )
     .bind(ctx.tenant_id)
@@ -717,6 +732,7 @@ async fn movements(State(state): State<AppState>, ctx: Ctx, Query(q): Query<Move
     .bind(&q.kind)
     .bind(q.page.limit())
     .bind(q.page.offset())
+    .bind(q.barcode.as_deref().map(str::trim).filter(|c| !c.is_empty()))
     .fetch_all(&state.db)
     .await?;
     if super::costs_hidden(&mut *state.db.acquire().await?, &ctx).await? {
@@ -853,9 +869,14 @@ pub struct AdjustBody {
     pub counted_qty: Option<i32>,
     /// Units affected (positive) for damage/loss/returns/write-off; signed delta for `manual`.
     pub quantity: Option<i32>,
-    /// Individually tracked items are identified by barcode.
+    /// Individually tracked items are identified by barcode. Roadmap 206: for a shared-barcode product, the barcode the
+    /// units are written off / returned / added under (optional).
     pub barcode: Option<String>,
     pub reason: String,
+    /// Roadmap 206: a count of a shared-barcode product — the units counted under each barcode (the rest of the counted
+    /// total is unassigned).
+    #[serde(default)]
+    pub barcode_counts: Option<std::collections::BTreeMap<String, i32>>,
 }
 
 /// Roadmap 142: one row of an uploaded stock balance sheet — the balance becomes `target` through an audited count
@@ -984,9 +1005,18 @@ async fn submit_adjustment(conn: &mut PgConnection, ctx: &Ctx, b: AdjustBody) ->
         }
         _ => return Err(bad("Unknown adjustment type")),
     };
-    if delta == 0 {
+    let by_barcode = b.kind == "count" && !p.track_items && b.barcode_counts.as_ref().is_some_and(|c| !c.is_empty());
+    if delta == 0 && !by_barcode {
         return Err(rule("No change: the quantity matches the current stock"));
     }
+    if let Some(c) = b.barcode_counts.as_ref().filter(|_| by_barcode) {
+        let counted = b.counted_qty.unwrap_or(0).max(0);
+        if c.values().any(|n| *n < 0) || c.values().sum::<i32>() > counted {
+            return Err(bad("The units counted per barcode cannot exceed the total counted"));
+        }
+    }
+    // Roadmap 206: a shared barcode named on a removal or a return (never for counts, which use barcode_counts).
+    let shared_barcode = if p.track_items || b.kind == "count" { None } else { b.barcode.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string) };
 
     let mut item_id = None;
     if p.track_items {
@@ -1013,8 +1043,9 @@ async fn submit_adjustment(conn: &mut PgConnection, ctx: &Ctx, b: AdjustBody) ->
     }
 
     let adj_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO stock_adjustments (tenant_id, branch_id, product_id, stock_item_id, kind, previous_qty, delta, new_qty, reason, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id",
+        "INSERT INTO stock_adjustments (tenant_id, branch_id, product_id, stock_item_id, kind, previous_qty, delta, new_qty, reason, created_by,
+                                        shared_barcode, barcode_counts)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id",
     )
     .bind(ctx.tenant_id)
     .bind(branch)
@@ -1026,6 +1057,8 @@ async fn submit_adjustment(conn: &mut PgConnection, ctx: &Ctx, b: AdjustBody) ->
     .bind(level.on_hand + delta)
     .bind(b.reason.trim())
     .bind(ctx.user_id)
+    .bind(&shared_barcode)
+    .bind(if by_barcode { b.barcode_counts.as_ref().map(sqlx::types::Json) } else { None })
     .fetch_one(&mut *conn)
     .await?;
 
@@ -1051,9 +1084,11 @@ async fn submit_adjustment(conn: &mut PgConnection, ctx: &Ctx, b: AdjustBody) ->
 }
 
 async fn apply_adjustment(conn: &mut PgConnection, ctx: &Ctx, adj_id: Uuid, approval_id: Option<Uuid>) -> AppResult<Value> {
-    let (branch, product, item, kind, delta, new_qty, reason, status): (Uuid, Uuid, Option<Uuid>, String, i32, i32, String, String) =
-        sqlx::query_as(
-            "SELECT branch_id, product_id, stock_item_id, kind, delta, new_qty, reason, status FROM stock_adjustments
+    #[allow(clippy::type_complexity)]
+    let (branch, product, item, kind, delta, new_qty, reason, status, shared_barcode, barcode_counts): (
+        Uuid, Uuid, Option<Uuid>, String, i32, i32, String, String, Option<String>, Option<sqlx::types::Json<std::collections::BTreeMap<String, i32>>>,
+    ) = sqlx::query_as(
+            "SELECT branch_id, product_id, stock_item_id, kind, delta, new_qty, reason, status, shared_barcode, barcode_counts FROM stock_adjustments
              WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
         )
         .bind(adj_id)
@@ -1068,7 +1103,10 @@ async fn apply_adjustment(conn: &mut PgConnection, ctx: &Ctx, adj_id: Uuid, appr
     let delta = if kind == "count" { new_qty - level.on_hand } else { delta };
     let s = settings::load(conn, ctx.tenant_id).await?;
 
-    if delta != 0 {
+    if let Some(counts) = barcode_counts.as_ref().filter(|_| kind == "count" && item.is_none()) {
+        // Roadmap 206: counted per barcode — each barcode becomes its counted units, the rest of the total unassigned.
+        inventory::set_counts(conn, ctx.tenant_id, Some(ctx.user_id), branch, product, movement_kind(&kind), "stock_adjustment", adj_id, &reason, new_qty.max(0), &counts.0).await?;
+    } else if delta != 0 {
         if let Some(item_id) = item {
             let new_status = match kind.as_str() {
                 "customer_return" => "in_stock",
@@ -1086,7 +1124,7 @@ async fn apply_adjustment(conn: &mut PgConnection, ctx: &Ctx, adj_id: Uuid, appr
                 .await?;
         }
         let check = if kind == "count" { Check::None } else { Check::OnHand };
-        let m = Movement::new(branch, product, movement_kind(&kind), delta).item(item).reference("stock_adjustment", adj_id).notes(&reason);
+        let m = Movement::new(branch, product, movement_kind(&kind), delta).item(item).reference("stock_adjustment", adj_id).notes(&reason).barcode(shared_barcode.as_deref());
         inventory::apply(conn, ctx.tenant_id, Some(ctx.user_id), s.stock.allow_negative, check, m).await?;
     }
     sqlx::query(
@@ -1125,6 +1163,10 @@ struct CountLine {
     scanned: bool,
     /// Roadmap 98: individually tracked products — the unit barcodes found on the shelf (each once).
     barcodes: Option<Vec<String>>,
+    /// Roadmap 206: shared-barcode products — the units counted under each barcode (scanned); the rest of `counted` is
+    /// unassigned.
+    #[serde(default)]
+    barcode_counts: Option<std::collections::BTreeMap<String, i32>>,
 }
 
 #[derive(Deserialize)]
@@ -1284,6 +1326,7 @@ async fn stock_count(State(state): State<AppState>, ctx: Ctx, Json(b): Json<Coun
                     quantity: Some(1),
                     barcode: Some((*code).clone()),
                     reason: format!("{reason}: not found on the shelf"),
+                    barcode_counts: None,
                 };
                 let (outcome, _) = submit_adjustment(&mut tx, &ctx, body).await?;
                 match outcome.approval_id {
@@ -1301,7 +1344,8 @@ async fn stock_count(State(state): State<AppState>, ctx: Ctx, Json(b): Json<Coun
             return Err(refused("Scan to count", format!("Scan or enter {name}'s barcode to count it")));
         }
         let level = inventory::lock(&mut tx, ctx.tenant_id, branch, line.product_id).await?;
-        if line.counted == level.on_hand {
+        let by_barcode = line.barcode_counts.as_ref().is_some_and(|c| !c.is_empty());
+        if line.counted == level.on_hand && !by_barcode {
             unchanged += 1;
             continue;
         }
@@ -1314,6 +1358,7 @@ async fn stock_count(State(state): State<AppState>, ctx: Ctx, Json(b): Json<Coun
             quantity: None,
             barcode: None,
             reason: reason.clone(),
+            barcode_counts: line.barcode_counts.clone(),
         };
         let (outcome, _) = submit_adjustment(&mut tx, &ctx, body).await?;
         variances.push(json!({ "product_id": line.product_id, "system": level.on_hand, "counted": line.counted, "variance": line.counted - level.on_hand }));
@@ -1779,4 +1824,60 @@ async fn receive_pending_notify(State(state): State<AppState>, ctx: Ctx, Path(id
     drop(conn);
     super::approvals::notify_approvers(&state, &ctx, id).await;
     Ok(Json(json!({ "notified": true })))
+}
+
+// ───────────────────────────── Roadmap 206: barcode-level stock ─────────────────────────────
+
+/// A product's stock per shared barcode at each branch the person may see: received, sold, returned, transferred,
+/// adjusted and on hand, with the units not assigned to a barcode — the product's total is their sum.
+async fn barcode_stock(State(state): State<AppState>, ctx: Ctx, Path(product_id): Path<Uuid>) -> AppResult<Json<Value>> {
+    ctx.require_any(&["stock.view", "products.view"])?;
+    let mut conn = state.db.acquire().await?;
+    let p = product_info(&mut conn, ctx.tenant_id, product_id).await?;
+    let rows: Vec<(Uuid, String, String, i64, i64, i64, i64, i64, i32)> = sqlx::query_as(
+        "WITH codes AS (
+             SELECT branch_id, barcode FROM barcode_levels WHERE tenant_id = $1 AND product_id = $2 AND branch_id = ANY($3)
+             UNION SELECT branch_id, barcode FROM stock_movements WHERE tenant_id = $1 AND product_id = $2 AND branch_id = ANY($3) AND barcode IS NOT NULL)
+         SELECT c.branch_id, b.name, c.barcode,
+                COALESCE(SUM(m.quantity) FILTER (WHERE m.kind IN ('received','opening')), 0)::bigint,
+                COALESCE(-SUM(m.quantity) FILTER (WHERE m.kind IN ('sale','order_completion')), 0)::bigint,
+                COALESCE(SUM(m.quantity) FILTER (WHERE m.kind IN ('sale_reversal','customer_return')), 0)::bigint,
+                COALESCE(SUM(m.quantity) FILTER (WHERE m.kind IN ('transfer_in','transfer_out')), 0)::bigint,
+                COALESCE(SUM(m.quantity) FILTER (WHERE m.kind NOT IN ('received','opening','sale','order_completion','sale_reversal','customer_return','transfer_in','transfer_out')), 0)::bigint,
+                COALESCE((SELECT l.on_hand FROM barcode_levels l WHERE l.branch_id = c.branch_id AND l.product_id = $2 AND l.barcode = c.barcode), 0)
+           FROM codes c JOIN branches b ON b.id = c.branch_id
+           LEFT JOIN stock_movements m ON m.tenant_id = $1 AND m.product_id = $2 AND m.branch_id = c.branch_id AND m.barcode = c.barcode
+          GROUP BY c.branch_id, b.name, c.barcode, b.created_at
+          ORDER BY b.created_at, c.barcode",
+    )
+    .bind(ctx.tenant_id)
+    .bind(product_id)
+    .bind(&ctx.branch_ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let levels: Vec<(Uuid, String, i32, i32)> = sqlx::query_as(
+        "SELECT sl.branch_id, b.name, sl.on_hand, sl.reserved FROM stock_levels sl JOIN branches b ON b.id = sl.branch_id
+          WHERE sl.tenant_id = $1 AND sl.product_id = $2 AND sl.branch_id = ANY($3) ORDER BY b.created_at",
+    )
+    .bind(ctx.tenant_id)
+    .bind(product_id)
+    .bind(&ctx.branch_ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let branches: Vec<Value> = levels
+        .iter()
+        .map(|(id, name, on_hand, reserved)| {
+            let held: i32 = rows.iter().filter(|r| r.0 == *id).map(|r| r.8).sum();
+            json!({ "branch_id": id, "branch_name": name, "on_hand": on_hand, "reserved": reserved, "held_by_barcodes": held, "unassigned": (on_hand - held).max(0) })
+        })
+        .collect();
+    Ok(Json(json!({
+        "product_id": product_id,
+        "tracked_per_item": p.track_items,
+        "barcodes": rows.iter().map(|(bid, bname, code, received, sold, returned, transfers, other, on_hand)| json!({
+            "branch_id": bid, "branch_name": bname, "barcode": code, "received": received, "sold": sold, "returned": returned,
+            "transfers": transfers, "other": other, "available": on_hand,
+        })).collect::<Vec<_>>(),
+        "branches": branches,
+    })))
 }

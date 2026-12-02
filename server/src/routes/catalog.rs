@@ -1663,9 +1663,17 @@ async fn lookup(State(state): State<AppState>, ctx: Ctx, Query(q): Query<LookupQ
     .await?;
     // Roadmap 173: the code is one of this product's shared barcodes (main, extra, or an old converted unit label).
     let barcode_match = item.is_none() && is_product_barcode(&mut *state.db.acquire().await?, ctx.tenant_id, product_id, code).await?;
+    // Roadmap 206: what this barcode itself can supply here — its own units plus units not assigned to any barcode.
+    let barcode_stock = if barcode_match && !product.track_items {
+        let (own, unassigned) = crate::inventory::barcode_available(&mut *state.db.acquire().await?, branch, product_id, code).await?;
+        Some(json!({ "barcode": code, "own": own, "unassigned": unassigned, "available": own + unassigned }))
+    } else {
+        None
+    };
     Ok(Json(json!({
         "product": product,
         "barcode_match": barcode_match,
+        "barcode_stock": barcode_stock,
         "other_branches": elsewhere.into_iter().map(|(id, name, available)| json!({ "branch_id": id, "branch_name": name, "available": available })).collect::<Vec<_>>(),
         "stock_item": item.map(|(id, _, bid, bname, status)| json!({
             "id": id, "barcode": super::barcodes::mask(&code), "branch_id": bid, "branch_name": bname, "status": status,

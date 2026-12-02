@@ -9,7 +9,15 @@ use rust_decimal::Decimal;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::error::{rule, AppResult};
+use crate::error::{refused, rule, AppResult};
+
+/// Roadmap 206: the refusal when a scanned shared barcode has no units left at the branch.
+pub const BARCODE_SHORT_TITLE: &str = "Insufficient stock for this barcode";
+pub const BARCODE_SHORT: &str = "Insufficient stock for this barcode. Other units of this product may be available under different barcodes.";
+
+/// Roadmap 206: how a movement was spread over barcodes — (barcode, signed quantity); `None` = units not assigned to a
+/// barcode. The parts add up to the movement.
+pub type Parts = Vec<(Option<String>, i32)>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Level {
@@ -60,6 +68,9 @@ pub struct Movement<'a> {
     pub occurred_on: Option<NaiveDate>,
     /// Roadmap 115: an earlier effective day (a backdated sale line) — the movement's business date.
     pub effective_date: Option<NaiveDate>,
+    /// Roadmap 206: the shared barcode this movement happens under (scanned at the till, received under, returned
+    /// under). `None` adds unassigned units, or removes unassigned units first (then the barcodes with the most units).
+    pub barcode: Option<&'a str>,
 }
 
 impl<'a> Movement<'a> {
@@ -78,7 +89,13 @@ impl<'a> Movement<'a> {
             notes: "",
             occurred_on: None,
             effective_date: None,
+            barcode: None,
         }
+    }
+    /// Roadmap 206: the shared barcode the units move under.
+    pub fn barcode(mut self, code: Option<&'a str>) -> Self {
+        self.barcode = code.map(str::trim).filter(|c| !c.is_empty());
+        self
     }
     /// Roadmap 115: dated on an earlier day (both its business date and the day it happened).
     pub fn dated(mut self, day: Option<NaiveDate>) -> Self {
@@ -122,6 +139,13 @@ pub enum Check {
     None,
 }
 
+/// What [`apply_full`] did: the (first) ledger row, the level after, and how the change was spread over barcodes.
+pub struct Applied {
+    pub id: Uuid,
+    pub level: Level,
+    pub parts: Parts,
+}
+
 /// Apply a movement: lock the level, enforce the check, write the ledger row, update the projection.
 pub async fn apply(
     conn: &mut PgConnection,
@@ -131,6 +155,140 @@ pub async fn apply(
     check: Check,
     m: Movement<'_>,
 ) -> AppResult<(Uuid, Level)> {
+    let a = apply_full(conn, tenant_id, user_id, allow_negative, check, m).await?;
+    Ok((a.id, a.level))
+}
+
+/// Roadmap 206: the units of a product at a branch held under barcodes, and those not assigned to any.
+pub async fn barcode_split(conn: &mut PgConnection, branch_id: Uuid, product_id: Uuid, on_hand: i32) -> AppResult<(i64, i32)> {
+    let held: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(on_hand), 0)::bigint FROM barcode_levels WHERE branch_id = $1 AND product_id = $2")
+        .bind(branch_id)
+        .bind(product_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok((held, (i64::from(on_hand) - held).max(0) as i32))
+}
+
+/// Roadmap 206: units one barcode can supply at a branch — its own balance plus unassigned units (never another
+/// barcode's units).
+pub async fn barcode_available(conn: &mut PgConnection, branch_id: Uuid, product_id: Uuid, barcode: &str) -> AppResult<(i32, i32)> {
+    let on_hand: i32 = sqlx::query_scalar("SELECT COALESCE((SELECT on_hand FROM stock_levels WHERE branch_id = $1 AND product_id = $2), 0)")
+        .bind(branch_id)
+        .bind(product_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let own: i32 = sqlx::query_scalar("SELECT COALESCE((SELECT on_hand FROM barcode_levels WHERE branch_id = $1 AND product_id = $2 AND barcode = $3), 0)")
+        .bind(branch_id)
+        .bind(product_id)
+        .bind(barcode)
+        .fetch_one(&mut *conn)
+        .await?;
+    let (_, unassigned) = barcode_split(conn, branch_id, product_id, on_hand).await?;
+    Ok((own, unassigned))
+}
+
+async fn bump(conn: &mut PgConnection, tenant_id: Uuid, branch_id: Uuid, product_id: Uuid, barcode: &str, delta: i32) -> AppResult<()> {
+    // A removal updates the existing row (an INSERT would check the negative value before ON CONFLICT).
+    if delta < 0 {
+        sqlx::query("UPDATE barcode_levels SET on_hand = on_hand + $4, updated_at = now() WHERE branch_id = $1 AND product_id = $2 AND barcode = $3")
+            .bind(branch_id)
+            .bind(product_id)
+            .bind(barcode)
+            .bind(delta)
+            .execute(&mut *conn)
+            .await?;
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO barcode_levels (tenant_id, branch_id, product_id, barcode, on_hand) VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (branch_id, product_id, barcode) DO UPDATE SET on_hand = barcode_levels.on_hand + EXCLUDED.on_hand, updated_at = now()",
+    )
+    .bind(tenant_id)
+    .bind(branch_id)
+    .bind(product_id)
+    .bind(barcode)
+    .bind(delta)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Roadmap 206: spread a change over barcodes (the stock level row is already locked by the caller). Adding: under the
+/// given barcode, else unassigned. Removing under a barcode: its own units, then unassigned units — never another
+/// barcode's (refused when short, unless negative stock is allowed). Removing without a barcode: unassigned units first,
+/// then the barcodes with the most units.
+async fn spread(conn: &mut PgConnection, tenant_id: Uuid, level: Level, allow_negative: bool, check: Check, m: &Movement<'_>) -> AppResult<Parts> {
+    if m.stock_item_id.is_some() {
+        return Ok(vec![(None, m.quantity)]);
+    }
+    if m.quantity > 0 {
+        if let Some(code) = m.barcode {
+            bump(conn, tenant_id, m.branch_id, m.product_id, code, m.quantity).await?;
+        }
+        return Ok(vec![(m.barcode.map(str::to_string), m.quantity)]);
+    }
+    let need = -m.quantity;
+    let (_, unassigned) = barcode_split(conn, m.branch_id, m.product_id, level.on_hand).await?;
+    let mut parts: Parts = Vec::new();
+    if let Some(code) = m.barcode {
+        let own: i32 = sqlx::query_scalar("SELECT COALESCE((SELECT on_hand FROM barcode_levels WHERE branch_id = $1 AND product_id = $2 AND barcode = $3), 0)")
+            .bind(m.branch_id)
+            .bind(m.product_id)
+            .bind(code)
+            .fetch_one(&mut *conn)
+            .await?;
+        if need > own + unassigned && !allow_negative && check != Check::None {
+            return Err(refused(BARCODE_SHORT_TITLE, format!("{BARCODE_SHORT} ({code}: {} available here)", own + unassigned)));
+        }
+        let take = need.min(own);
+        if take > 0 {
+            bump(conn, tenant_id, m.branch_id, m.product_id, code, -take).await?;
+            parts.push((Some(code.to_string()), -take));
+        }
+        if need > take {
+            parts.push((None, -(need - take)));
+        }
+        return Ok(parts);
+    }
+    let from_unassigned = need.min(unassigned);
+    if from_unassigned > 0 {
+        parts.push((None, -from_unassigned));
+    }
+    let mut rest = need - from_unassigned;
+    if rest > 0 {
+        let rows: Vec<(String, i32)> = sqlx::query_as(
+            "SELECT barcode, on_hand FROM barcode_levels WHERE branch_id = $1 AND product_id = $2 AND on_hand > 0 ORDER BY on_hand DESC, barcode",
+        )
+        .bind(m.branch_id)
+        .bind(m.product_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (code, on_hand) in rows {
+            if rest == 0 {
+                break;
+            }
+            let take = rest.min(on_hand);
+            bump(conn, tenant_id, m.branch_id, m.product_id, &code, -take).await?;
+            parts.push((Some(code), -take));
+            rest -= take;
+        }
+        if rest > 0 {
+            // Only where negative stock is allowed (checked before): the shortfall is unassigned.
+            parts.push((None, -rest));
+        }
+    }
+    Ok(parts)
+}
+
+/// [`apply`] with the barcode spread (roadmap 206): one ledger row per barcode part (they add up to the change).
+pub async fn apply_full(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    user_id: Option<Uuid>,
+    allow_negative: bool,
+    check: Check,
+    m: Movement<'_>,
+) -> AppResult<Applied> {
     let level = lock(conn, tenant_id, m.branch_id, m.product_id).await?;
     if m.quantity < 0 && !allow_negative {
         let need = -m.quantity;
@@ -148,29 +306,36 @@ pub async fn apply(
         }
     }
 
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO stock_movements (tenant_id, branch_id, product_id, stock_item_id, kind, quantity, unit_cost,
-                                      unit_price, ref_type, ref_id, supplier_id, notes, user_id, occurred_on, effective_date)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, COALESCE($14, CURRENT_DATE), $15)
-         RETURNING id",
-    )
-    .bind(tenant_id)
-    .bind(m.branch_id)
-    .bind(m.product_id)
-    .bind(m.stock_item_id)
-    .bind(m.kind)
-    .bind(m.quantity)
-    .bind(m.unit_cost)
-    .bind(m.unit_price)
-    .bind(m.ref_type)
-    .bind(m.ref_id)
-    .bind(m.supplier_id)
-    .bind(m.notes)
-    .bind(user_id)
-    .bind(m.occurred_on)
-    .bind(m.effective_date)
-    .fetch_one(&mut *conn)
-    .await?;
+    let parts = spread(conn, tenant_id, level, allow_negative, check, &m).await?;
+    let mut first: Option<Uuid> = None;
+    for (code, qty) in &parts {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO stock_movements (tenant_id, branch_id, product_id, stock_item_id, kind, quantity, unit_cost,
+                                          unit_price, ref_type, ref_id, supplier_id, notes, user_id, occurred_on, effective_date, barcode)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, COALESCE($14, CURRENT_DATE), $15, $16)
+             RETURNING id",
+        )
+        .bind(tenant_id)
+        .bind(m.branch_id)
+        .bind(m.product_id)
+        .bind(m.stock_item_id)
+        .bind(m.kind)
+        .bind(qty)
+        .bind(m.unit_cost)
+        .bind(m.unit_price)
+        .bind(m.ref_type)
+        .bind(m.ref_id)
+        .bind(m.supplier_id)
+        .bind(m.notes)
+        .bind(user_id)
+        .bind(m.occurred_on)
+        .bind(m.effective_date)
+        .bind(code)
+        .fetch_one(&mut *conn)
+        .await?;
+        first.get_or_insert(id);
+    }
+    let id = first.expect("a movement has at least one part");
 
     let after: (i32, i32) = sqlx::query_as(
         "UPDATE stock_levels SET on_hand = on_hand + $3, updated_at = now()
@@ -182,7 +347,64 @@ pub async fn apply(
     .fetch_one(&mut *conn)
     .await?;
 
-    Ok((id, Level { on_hand: after.0, reserved: after.1 }))
+    Ok(Applied { id, level: Level { on_hand: after.0, reserved: after.1 }, parts })
+}
+
+/// Roadmap 206: remember which barcodes left for a sale line or a transfer (the removal's barcode parts).
+pub async fn record_allocation(conn: &mut PgConnection, tenant_id: Uuid, ref_type: &str, ref_id: Uuid, sale_item_id: Option<Uuid>, product_id: Uuid, parts: &Parts) -> AppResult<()> {
+    for (code, qty) in parts {
+        if let (Some(code), true) = (code, *qty < 0) {
+            sqlx::query(
+                "INSERT INTO stock_barcode_allocations (tenant_id, ref_type, ref_id, sale_item_id, product_id, barcode, quantity) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(tenant_id)
+            .bind(ref_type)
+            .bind(ref_id)
+            .bind(sale_item_id)
+            .bind(product_id)
+            .bind(code)
+            .bind(-qty)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Roadmap 206: the barcodes `qty` units coming back from a sale or a transfer return under — those that left for it
+/// (the line's own first when `sale_item_id` is given), each once; anything beyond is unassigned.
+pub async fn take_back(conn: &mut PgConnection, tenant_id: Uuid, ref_type: &str, ref_id: Uuid, sale_item_id: Option<Uuid>, product_id: Uuid, qty: i32) -> AppResult<Parts> {
+    let rows: Vec<(Uuid, String, i32)> = sqlx::query_as(
+        "SELECT id, barcode, quantity - returned FROM stock_barcode_allocations
+          WHERE tenant_id = $1 AND ref_type = $2 AND ref_id = $3 AND product_id = $4 AND returned < quantity
+          ORDER BY (sale_item_id IS NOT DISTINCT FROM $5) DESC, created_at DESC
+          FOR UPDATE",
+    )
+    .bind(tenant_id)
+    .bind(ref_type)
+    .bind(ref_id)
+    .bind(product_id)
+    .bind(sale_item_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut rest = qty;
+    let mut parts: Parts = Vec::new();
+    for (id, code, left) in rows {
+        if rest == 0 {
+            break;
+        }
+        let n = rest.min(left);
+        sqlx::query("UPDATE stock_barcode_allocations SET returned = returned + $2 WHERE id = $1").bind(id).bind(n).execute(&mut *conn).await?;
+        match parts.iter_mut().find(|(c, _)| c.as_deref() == Some(code.as_str())) {
+            Some((_, q)) => *q += n,
+            None => parts.push((Some(code), n)),
+        }
+        rest -= n;
+    }
+    if rest > 0 {
+        parts.push((None, rest));
+    }
+    Ok(parts)
 }
 
 /// Hold units for a confirmed order (Physical − Reserved = Available-to-Sell).
@@ -251,4 +473,75 @@ pub async fn ensure_product_in_branch(conn: &mut PgConnection, tenant_id: Uuid, 
         Some(false) => Err(rule("This product is not available in the selected branch")),
         Some(true) => Ok(()),
     }
+}
+
+/// Roadmap 206: a stock take that counted units per barcode — the product's level becomes `total` and each barcode at
+/// the branch becomes its counted units (barcodes not counted become 0); the rest of `total` is unassigned. One ledger
+/// row per barcode (and for unassigned units) whose balance changes; the rows add up to the product's change.
+#[allow(clippy::too_many_arguments)]
+pub async fn set_counts(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    user_id: Option<Uuid>,
+    branch_id: Uuid,
+    product_id: Uuid,
+    kind: &str,
+    ref_type: &str,
+    ref_id: Uuid,
+    notes: &str,
+    total: i32,
+    counts: &std::collections::BTreeMap<String, i32>,
+) -> AppResult<Level> {
+    let level = lock(conn, tenant_id, branch_id, product_id).await?;
+    let counted: i32 = counts.values().sum();
+    if counts.values().any(|n| *n < 0) || counted > total {
+        return Err(rule("The units counted per barcode cannot exceed the total counted"));
+    }
+    let current: Vec<(String, i32)> = sqlx::query_as("SELECT barcode, on_hand FROM barcode_levels WHERE branch_id = $1 AND product_id = $2")
+        .bind(branch_id)
+        .bind(product_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    let held: i32 = current.iter().map(|(_, n)| *n).sum();
+    let mut changes: Parts = Vec::new();
+    let mut codes: Vec<&String> = current.iter().map(|(c, _)| c).chain(counts.keys()).collect();
+    codes.sort();
+    codes.dedup();
+    for code in codes {
+        let now = current.iter().find(|(c, _)| c == code).map_or(0, |(_, n)| *n);
+        let target = counts.get(code).copied().unwrap_or(0);
+        if target != now {
+            bump(conn, tenant_id, branch_id, product_id, code, target - now).await?;
+            changes.push((Some(code.clone()), target - now));
+        }
+    }
+    let unassigned_change = (total - counted) - (level.on_hand - held);
+    if unassigned_change != 0 {
+        changes.push((None, unassigned_change));
+    }
+    for (code, qty) in &changes {
+        sqlx::query(
+            "INSERT INTO stock_movements (tenant_id, branch_id, product_id, kind, quantity, ref_type, ref_id, notes, user_id, barcode)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+        )
+        .bind(tenant_id)
+        .bind(branch_id)
+        .bind(product_id)
+        .bind(kind)
+        .bind(qty)
+        .bind(ref_type)
+        .bind(ref_id)
+        .bind(notes)
+        .bind(user_id)
+        .bind(code)
+        .execute(&mut *conn)
+        .await?;
+    }
+    let after: (i32, i32) = sqlx::query_as("UPDATE stock_levels SET on_hand = $3, updated_at = now() WHERE branch_id = $1 AND product_id = $2 RETURNING on_hand, reserved")
+        .bind(branch_id)
+        .bind(product_id)
+        .bind(total)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(Level { on_hand: after.0, reserved: after.1 })
 }

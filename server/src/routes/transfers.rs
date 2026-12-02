@@ -649,7 +649,9 @@ async fn dispatch(State(state): State<AppState>, ctx: Ctx, Path(id): Path<Uuid>)
             }
         }
         let m = Movement::new(t.from_branch_id, *product_id, "transfer_out", -qty).item(*item_id).reference("transfer", id).notes(&note);
-        inventory::apply(&mut tx, ctx.tenant_id, Some(ctx.user_id), s.stock.allow_negative, Check::Available, m).await?;
+        let applied = inventory::apply_full(&mut tx, ctx.tenant_id, Some(ctx.user_id), s.stock.allow_negative, Check::Available, m).await?;
+        // Roadmap 206: the barcodes leaving are received under the same barcodes at the destination.
+        inventory::record_allocation(&mut tx, ctx.tenant_id, "transfer", id, None, *product_id, &applied.parts).await?;
     }
     sqlx::query("UPDATE transfers SET status='dispatched', dispatched_by=$2, dispatched_at=now() WHERE id=$1 AND tenant_id = $3")
         .bind(id)
@@ -737,8 +739,11 @@ async fn receive_inner(conn: &mut PgConnection, ctx: &Ctx, t: &TransferRow, item
                 .await?;
         }
         inventory::make_available(conn, ctx.tenant_id, *product_id, t.to_branch_id).await?;
-        let m = Movement::new(t.to_branch_id, *product_id, "transfer_in", *qty).item(*item_id).reference("transfer", t.id).notes(&note);
-        inventory::apply(conn, ctx.tenant_id, Some(ctx.user_id), true, Check::None, m).await?;
+        let parts = if item_id.is_some() { vec![(None, *qty)] } else { inventory::take_back(conn, ctx.tenant_id, "transfer", t.id, None, *product_id, *qty).await? };
+        for (code, n) in &parts {
+            let m = Movement::new(t.to_branch_id, *product_id, "transfer_in", *n).item(*item_id).reference("transfer", t.id).notes(&note).barcode(code.as_deref());
+            inventory::apply(conn, ctx.tenant_id, Some(ctx.user_id), true, Check::None, m).await?;
+        }
         for (kind, n, label) in [("loss", short, "Short on arrival"), ("damage", damaged, "Damaged on arrival")] {
             if n > 0 {
                 let why = format!("{label} — {} ({reason})", t.transfer_no);

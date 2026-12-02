@@ -11,6 +11,7 @@ needed): what a user or operator notices, then the roadmap number and module lin
 
 ## 2026-12-02
 
+- **Barcode stock is now strict once counted**: after a stock take by barcode, a scanned barcode sells only its own units at that branch — the fourth scan of a barcode holding 3 is refused (*Only 3 units are available under this barcode in the selected branch…*), on every till path and on the server; stock takes must scan every unit; Stock → **Barcode check** lists past sales that exceeded a barcode and products to recount (207, [stock](modules/07-stock.md#stock-per-barcode-roadmaps-206-207)).
 - **Stock per barcode**: a product with several barcodes keeps each barcode's own quantity at every branch. A scanned barcode sells only its own units (*Insufficient stock for this barcode…*), the cart groups a product's barcodes, and returns, corrections, transfers, stock takes and write-offs keep the right barcode. See it under Products → (product) → Stock by barcode. Existing stock is unassigned until counted by barcode. (206, [stock](modules/07-stock.md))
 
 ## 2026-11-29

@@ -5327,8 +5327,11 @@ lk = call("GET", f"/products/lookup?code={bc2}")
 check("either barcode identifies Product A", lk["product"]["id"] == pa and lk["barcode_match"] is True and call("GET", f"/products/lookup?code={bc1}")["barcode_match"] is True)
 call("POST", "/stock/receive", {"product_id": pa, "quantity": 6, "barcodes": [bc1, bc2], "barcode_counts": {bc1: 3, bc2: 3}, "barcode_sources": ["scanner", "scanner"]})
 check("received 3 under each barcode: 6 units of one product (counted once)", lv173() == 6, lv173())
-mv173 = next(m for m in call("GET", f"/stock/movements?product_id={pa}&period=year&limit=10")["items"] if m["kind"] == "received")
-check("the movement notes which barcodes the units came under", f"{bc1} × 3" in mv173["notes"] and f"{bc2} × 3" in mv173["notes"] and mv173["quantity"] == 6, mv173["notes"])
+rec173 = [m for m in call("GET", f"/stock/movements?product_id={pa}&period=year&limit=10")["items"] if m["kind"] == "received"]
+mv173 = rec173[0]
+# Roadmap 206: one ledger row per barcode (they add up to the receipt), each noting the whole delivery.
+check("the movement notes which barcodes the units came under", f"{bc1} × 3" in mv173["notes"] and f"{bc2} × 3" in mv173["notes"]
+      and sum(m["quantity"] for m in rec173) == 6 and sorted((m["barcode"], m["quantity"]) for m in rec173) == sorted([(bc1, 3), (bc2, 3)]), [(m["barcode"], m["quantity"]) for m in rec173])
 r = call("POST", "/stock/receive", {"product_id": pa, "quantity": 5, "barcodes": [bc1, bc2], "barcode_counts": {bc1: 3, bc2: 3}}, expect=400)
 check("counts that do not add up are refused", "add up" in r["error"]["message"], r)
 r = call("POST", "/stock/receive", {"product_id": pa, "quantity": 1, "barcodes": [f"999{suffix[-6:]}1"]}, expect=422)
@@ -6920,6 +6923,12 @@ prop206 = {"sale_date": ed206["sale_date"], "sale_time": ed206["sale_time"], "br
 sub206 = call("POST", f"/sales/{se206}/edit", {"proposal": prop206, "reason": "Only one bottle taken", "revision": ed206["revision"]})
 call("POST", f"/approvals/{sub206['approval_id']}/approve", {"comments": "ok"})
 check("approved sale edit: the unit taken off returns under Barcode 002", bars206().get(c002, 0) == before206 + 1, (before206, bars206()))
+# Removing a barcode from the product: its units stay in stock, unassigned (nothing stuck under a code it no longer has).
+total206, held002 = here206()["on_hand"], bars206().get(c002, 0)
+un206 = here206()["unassigned"]
+call("DELETE", f"/products/{pa}/barcodes/{c002}")
+check("a removed barcode's units become unassigned; the product's stock is unchanged", bars206().get(c002, 0) == 0
+      and here206()["on_hand"] == total206 and here206()["unassigned"] == un206 + held002, (here206(), bars206()))
 call("PUT", "/settings", {**call("GET", "/settings")["settings"], "sales": _s206["sales"], "stock": _s206["stock"]})
 
 step("Roadmap 47: duplicate submissions refused by the server")

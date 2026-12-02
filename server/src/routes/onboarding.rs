@@ -2767,6 +2767,9 @@ async fn post_product(conn: &mut PgConnection, ctx: &Ctx, batch: Uuid, mode: &st
                 .await?;
             if !individual {
                 super::catalog::convert_units(conn, ctx.tenant_id, id).await?;
+            } else {
+                // Roadmap 206: per-barcode balances end with shared tracking (the units stay, unassigned).
+                crate::inventory::release_barcodes(conn, ctx.tenant_id, Some(ctx.user_id), id, None, "Product now tracked per item").await?;
             }
         }
         new = false;

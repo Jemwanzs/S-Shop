@@ -545,3 +545,40 @@ pub async fn set_counts(
         .await?;
     Ok(Level { on_hand: after.0, reserved: after.1 })
 }
+
+/// Roadmap 206: a barcode no longer identifies this product's units (removed from the product, replaced as its main
+/// barcode, or the product switched to individually tracked items) — the units held under it at every branch become
+/// unassigned. Two ledger rows per branch (out of the barcode, into unassigned) keep the product's stock unchanged and
+/// the barcode history complete. `code = None`: every barcode of the product.
+pub async fn release_barcodes(conn: &mut PgConnection, tenant_id: Uuid, user_id: Option<Uuid>, product_id: Uuid, code: Option<&str>, notes: &str) -> AppResult<i32> {
+    let rows: Vec<(Uuid, String, i32)> = sqlx::query_as(
+        "SELECT branch_id, barcode, on_hand FROM barcode_levels WHERE tenant_id = $1 AND product_id = $2 AND ($3::text IS NULL OR barcode = $3) AND on_hand > 0",
+    )
+    .bind(tenant_id)
+    .bind(product_id)
+    .bind(code)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut moved = 0;
+    for (branch_id, barcode, n) in rows {
+        lock(conn, tenant_id, branch_id, product_id).await?;
+        bump(conn, tenant_id, branch_id, product_id, &barcode, -n).await?;
+        for (c, q) in [(Some(barcode.as_str()), -n), (None, n)] {
+            sqlx::query(
+                "INSERT INTO stock_movements (tenant_id, branch_id, product_id, kind, quantity, ref_type, ref_id, notes, user_id, barcode)
+                 VALUES ($1,$2,$3,'adjustment',$4,'product',$3,$5,$6,$7)",
+            )
+            .bind(tenant_id)
+            .bind(branch_id)
+            .bind(product_id)
+            .bind(q)
+            .bind(notes)
+            .bind(user_id)
+            .bind(c)
+            .execute(&mut *conn)
+            .await?;
+        }
+        moved += n;
+    }
+    Ok(moved)
+}

@@ -1031,7 +1031,9 @@ async fn remove_barcode(State(state): State<AppState>, ctx: Ctx, Path((id, code)
     if n == 0 {
         return Err(AppError::NotFound("Barcode on this product"));
     }
-    audit::record(&mut tx, &ctx, Entry::new("products", "barcode_removed", "product", id).before(json!({ "barcode": code }))).await?;
+    // Roadmap 206: units held under the removed barcode stay in stock, unassigned.
+    let released = crate::inventory::release_barcodes(&mut tx, ctx.tenant_id, Some(ctx.user_id), id, Some(&code), &format!("Barcode {code} removed from the product")).await?;
+    audit::record(&mut tx, &ctx, Entry::new("products", "barcode_removed", "product", id).before(json!({ "barcode": code })).after(json!({ "units_unassigned": released }))).await?;
     tx.commit().await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -1254,6 +1256,17 @@ async fn apply_update(conn: &mut PgConnection, ctx: &Ctx, id: Uuid, b: &ProductB
     .execute(&mut *conn)
     .await?;
     write_branches(conn, id, b).await?;
+    // Roadmap 206: a replaced main barcode (not kept as an extra one), or the product switched to individually tracked
+    // items — units held under the old barcode(s) stay in stock, unassigned.
+    let old_main = before.get("barcode").and_then(Value::as_str).map(str::to_string);
+    if track && before.get("track_items").and_then(Value::as_bool) != Some(true) {
+        crate::inventory::release_barcodes(conn, ctx.tenant_id, Some(ctx.user_id), id, None, "Product now tracked per item").await?;
+    } else if let Some(old) = old_main.filter(|o| b.barcode.as_deref() != Some(o.as_str())) {
+        let kept: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM product_barcodes WHERE product_id = $1 AND barcode = $2)").bind(id).bind(&old).fetch_one(&mut *conn).await?;
+        if !kept {
+            crate::inventory::release_barcodes(conn, ctx.tenant_id, Some(ctx.user_id), id, Some(&old), &format!("Main barcode {old} replaced")).await?;
+        }
+    }
     // Roadmap 170: in the same transaction as the product, so the units and the product never disagree.
     if leaving_units {
         let n = convert_units(conn, ctx.tenant_id, id).await?;

@@ -9,6 +9,10 @@ needed): what a user or operator notices, then the roadmap number and module lin
 
 ---
 
+## 2026-12-02
+
+- **Stock per barcode**: a product with several barcodes keeps each barcode's own quantity at every branch. A scanned barcode sells only its own units (*Insufficient stock for this barcode…*), the cart groups a product's barcodes, and returns, corrections, transfers, stock takes and write-offs keep the right barcode. See it under Products → (product) → Stock by barcode. Existing stock is unassigned until counted by barcode. (206, [stock](modules/07-stock.md))
+
 ## 2026-11-29
 
 - **Tenant Administrators can approve their own requests of every type**: sale cancellations, refunds, expenses and credit write-offs included, plus steps assigned to others and later levels — with a reason, recorded in the audit trail. Waiting requests became actionable at once. Switch: Settings → Workflow engine → *Allow Tenant Administrator Approval Override*. (205, [approvals](modules/15-approvals.md))

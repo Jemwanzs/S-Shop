@@ -78,6 +78,7 @@ them. Everywhere stock moves, the barcode follows:
 | Stock take | Scanning counts each unit under the barcode read; on approval each barcode becomes its counted units, the rest of the total is unassigned |
 | Adjustments, write-offs | Optionally under a chosen barcode (*Barcode* field); otherwise unassigned units first |
 | Deleting a receipt line | Removed from the barcode it was received under |
+| Barcode removed from the product, main barcode replaced, or product switched to individually tracked items | The units held under it stay in stock as unassigned (recorded in the ledger; the product's stock is unchanged) |
 
 Checked on the server inside one transaction under the product's stock lock: no barcode goes negative and two tills
 cannot oversell one barcode. Approvals never post early (stock moves only when the request is approved). Product page →

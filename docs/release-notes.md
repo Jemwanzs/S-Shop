@@ -9,6 +9,10 @@ needed): what a user or operator notices, then the roadmap number and module lin
 
 ---
 
+## 2026-12-03
+
+- **Transfers by barcode, down to the last unit**: the new-transfer form lists each barcode with the units it holds at the source and sends exactly those units, which arrive under the same barcodes at the destination; a barcode cannot give more than it holds (*Only 1 unit is available under this barcode in the source branch.* / *No stock is available for transfer under this barcode.*); units on transfers awaiting dispatch are not promised twice, approval checks stock again, and the source may be left at zero (208, [transfers](modules/08-transfers.md#the-last-unit-and-barcode-level-dispatch-roadmap-208)).
+
 ## 2026-12-02
 
 - **Barcode stock is now strict once counted**: after a stock take by barcode, a scanned barcode sells only its own units at that branch — the fourth scan of a barcode holding 3 is refused (*Only 3 units are available under this barcode in the selected branch…*), on every till path and on the server; stock takes must scan every unit; Stock → **Barcode check** lists past sales that exceeded a barcode and products to recount (207, [stock](modules/07-stock.md#stock-per-barcode-roadmaps-206-207)).

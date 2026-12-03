@@ -7,6 +7,8 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -36,6 +38,7 @@ pub fn routes() -> Router<AppState> {
         .route("/transfers/{id}/receive", post(receive))
         .route("/transfers/{id}/cancel", post(cancel))
         .route("/transfers/prices", get(price_check))
+        .route("/transfers/stock/{product_id}", get(source_stock_route))
         .route("/transfers/{id}/prices/{product_id}", post(decide_price))
 }
 
@@ -131,9 +134,9 @@ async fn detail(State(state): State<AppState>, ctx: Ctx, Path(id): Path<Uuid>) -
     let mut conn = state.db.acquire().await?;
     let t = load(&mut conn, &ctx, id, false).await?;
     let items: Vec<(Uuid, Uuid, String, String, i32, Option<String>, i32, i32)> = sqlx::query_as(
-        "SELECT ti.id, ti.product_id, p.name, p.code, ti.quantity, mask_item(si.barcode), ti.short_qty, ti.damaged_qty FROM transfer_items ti
+        "SELECT ti.id, ti.product_id, p.name, p.code, ti.quantity, COALESCE(mask_item(si.barcode), ti.barcode), ti.short_qty, ti.damaged_qty FROM transfer_items ti
          JOIN products p ON p.id = ti.product_id LEFT JOIN stock_items si ON si.id = ti.stock_item_id
-         WHERE ti.transfer_id = $1 ORDER BY p.name",
+         WHERE ti.transfer_id = $1 ORDER BY p.name, ti.barcode NULLS LAST",
     )
     .bind(id)
     .fetch_all(&mut *conn)
@@ -382,8 +385,10 @@ async fn close_prices(conn: &mut PgConnection, id: Uuid) -> AppResult<()> {
 /// What approvers see: each product, its quantity and the proposed price treatment at the destination.
 async fn approval_payload(conn: &mut PgConnection, ctx: &Ctx, id: Uuid) -> AppResult<(String, Value)> {
     let t = load(conn, ctx, id, false).await?;
-    let lines: Vec<(Uuid, String, String, i64, Option<Decimal>, Option<Decimal>, Option<String>, Option<Decimal>, Option<String>)> = sqlx::query_as(
-        "SELECT ti.product_id, p.name, p.code, SUM(ti.quantity)::bigint, tp.source_price, tp.dest_price, tp.action, tp.new_price, tp.status
+    #[allow(clippy::type_complexity)]
+    let lines: Vec<(Uuid, String, String, i64, Option<Decimal>, Option<Decimal>, Option<String>, Option<Decimal>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT ti.product_id, p.name, p.code, SUM(ti.quantity)::bigint, tp.source_price, tp.dest_price, tp.action, tp.new_price, tp.status,
+                string_agg(ti.barcode || ' × ' || ti.quantity, ', ' ORDER BY ti.barcode) FILTER (WHERE ti.barcode IS NOT NULL)
          FROM transfer_items ti JOIN products p ON p.id = ti.product_id
          LEFT JOIN transfer_prices tp ON tp.transfer_id = ti.transfer_id AND tp.product_id = ti.product_id
          WHERE ti.transfer_id = $1 GROUP BY ti.product_id, p.name, p.code, tp.source_price, tp.dest_price, tp.action, tp.new_price, tp.status
@@ -392,13 +397,13 @@ async fn approval_payload(conn: &mut PgConnection, ctx: &Ctx, id: Uuid) -> AppRe
     .bind(id)
     .fetch_all(&mut *conn)
     .await?;
-    let first = lines.first().map(|l| format!("{} × {}", l.3, l.1)).unwrap_or_default();
+    let first = lines.first().map(|l| format!("{} × {}{}", l.3, l.1, l.9.as_deref().map(|b| format!(" ({b})")).unwrap_or_default())).unwrap_or_default();
     let more = if lines.len() > 1 { format!(" (+{} more)", lines.len() - 1) } else { String::new() };
     let summary = format!("Transfer {} · {first}{more} · {} → {}", t.transfer_no, t.from_branch_name, t.to_branch_name);
     let payload = json!({
         "transfer_no": t.transfer_no, "from_branch_name": t.from_branch_name, "to_branch_name": t.to_branch_name, "total_units": t.total_units,
-        "lines": lines.into_iter().map(|(pid, name, code, qty, source, dest, action, new, status)| json!({
-            "product_id": pid, "product_name": name, "product_code": code, "quantity": qty, "source_price": source, "dest_price": dest,
+        "lines": lines.into_iter().map(|(pid, name, code, qty, source, dest, action, new, status, barcodes)| json!({
+            "product_id": pid, "product_name": name, "product_code": code, "quantity": qty, "barcodes": barcodes, "source_price": source, "dest_price": dest,
             "price_action": action.unwrap_or_else(|| "keep".into()), "new_price": new, "price_status": status.unwrap_or_else(|| "unchanged".into()),
         })).collect::<Vec<_>>(),
     });
@@ -411,6 +416,9 @@ struct ItemBody {
     quantity: i32,
     #[serde(default)]
     barcodes: Vec<String>,
+    /// Roadmap 208: shared barcodes and the units transferred under each (products not tracked per item).
+    #[serde(default)]
+    barcode_counts: BTreeMap<String, i32>,
     /// Roadmap 176: the destination's price — keep (default) | source (the source branch's price) | custom (`new_price`).
     #[serde(default)]
     price_action: Option<String>,
@@ -484,10 +492,13 @@ async fn create(State(state): State<AppState>, ctx: Ctx, Json(b): Json<CreateBod
         if item.quantity <= 0 {
             return Err(bad(format!("Enter a quantity for {name}")));
         }
-        let level = inventory::lock(&mut tx, ctx.tenant_id, from, item.product_id).await?;
-        if level.available() < item.quantity {
-            return Err(rule(format!("Only {} × {name} available to transfer", level.available().max(0))));
+        if b.items.iter().filter(|i| i.product_id == item.product_id).count() > 1 {
+            return Err(bad(format!("{name} is on the transfer twice — add it once (with its barcodes)")));
         }
+        // Roadmap 208: every unit available may go (the source may be left at zero, never below), less what other
+        // transfers awaiting dispatch already hold; per barcode, only that barcode's units.
+        let counts = if track { BTreeMap::new() } else { item.barcode_counts.clone() };
+        check_lines(&mut tx, &ctx, from, item.product_id, &name, item.quantity, &counts, None).await?;
         if track {
             let codes: Vec<String> = item.barcodes.iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
             if codes.len() != item.quantity as usize {
@@ -520,12 +531,21 @@ async fn create(State(state): State<AppState>, ctx: Ctx, Json(b): Json<CreateBod
                     .await?;
             }
         } else {
-            sqlx::query("INSERT INTO transfer_items (transfer_id, product_id, quantity) VALUES ($1,$2,$3)")
-                .bind(id)
-                .bind(item.product_id)
-                .bind(item.quantity)
-                .execute(&mut *tx)
-                .await?;
+            // Roadmap 208: one line per barcode, and the rest (products not counted by barcode) as a product line.
+            let per: i32 = counts.values().sum();
+            let mut parts: Vec<(Option<&str>, i32)> = counts.iter().map(|(c, n)| (Some(c.as_str()), *n)).collect();
+            if item.quantity > per {
+                parts.push((None, item.quantity - per));
+            }
+            for (code, n) in parts {
+                sqlx::query("INSERT INTO transfer_items (transfer_id, product_id, quantity, barcode) VALUES ($1,$2,$3,$4)")
+                    .bind(id)
+                    .bind(item.product_id)
+                    .bind(n)
+                    .bind(code)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
     }
     record_prices(&mut tx, &ctx, id, from, b.to_branch_id, &b.items, b.price_confirmed).await?;
@@ -567,6 +587,7 @@ async fn create(State(state): State<AppState>, ctx: Ctx, Json(b): Json<CreateBod
 }
 
 async fn submit_inner(conn: &mut PgConnection, ctx: &Ctx, id: Uuid, from: Uuid, no: &str) -> AppResult<(&'static str, Option<Uuid>)> {
+    recheck(conn, ctx, id).await?;
     if workflow::needs_approval(conn, ctx, "stock.transfer", workflow::Gate::branch(from)).await? {
         sqlx::query("UPDATE transfers SET status = 'pending_approval' WHERE id = $1 AND tenant_id = $2").bind(id).bind(ctx.tenant_id).execute(&mut *conn).await?;
         // Roadmap 176: approvers see the products, quantities and proposed prices — not only the transfer number.
@@ -615,9 +636,11 @@ async fn submit(State(state): State<AppState>, ctx: Ctx, Path(id): Path<Uuid>) -
     Ok(Json(json!({ "status": status, "approval_id": approval })))
 }
 
-/// (line id, product, tracked unit, quantity)
-async fn transfer_items(conn: &mut PgConnection, id: Uuid) -> AppResult<Vec<(Uuid, Uuid, Option<Uuid>, i32)>> {
-    Ok(sqlx::query_as("SELECT id, product_id, stock_item_id, quantity FROM transfer_items WHERE transfer_id = $1")
+/// (line id, product, tracked unit, quantity, shared barcode — roadmap 208)
+type Line = (Uuid, Uuid, Option<Uuid>, i32, Option<String>);
+
+async fn transfer_items(conn: &mut PgConnection, id: Uuid) -> AppResult<Vec<Line>> {
+    Ok(sqlx::query_as("SELECT id, product_id, stock_item_id, quantity, barcode FROM transfer_items WHERE transfer_id = $1 ORDER BY barcode NULLS LAST")
         .bind(id)
         .fetch_all(&mut *conn)
         .await?)
@@ -635,7 +658,7 @@ async fn dispatch(State(state): State<AppState>, ctx: Ctx, Path(id): Path<Uuid>)
     let s = settings::load(&mut tx, ctx.tenant_id).await?;
     let items = transfer_items(&mut tx, id).await?;
     let note = format!("Transfer {} → {}", t.transfer_no, t.to_branch_name);
-    for (_, product_id, item_id, qty) in &items {
+    for (_, product_id, item_id, qty, code) in &items {
         if let Some(si) = item_id {
             let n = sqlx::query("UPDATE stock_items SET status='in_transit', updated_at=now() WHERE id=$1 AND status='in_stock' AND branch_id=$2 AND tenant_id = $3")
                 .bind(si)
@@ -648,10 +671,14 @@ async fn dispatch(State(state): State<AppState>, ctx: Ctx, Path(id): Path<Uuid>)
                 return Err(rule("An item on this transfer is no longer in stock at the source branch"));
             }
         }
-        let m = Movement::new(t.from_branch_id, *product_id, "transfer_out", -qty).item(*item_id).reference("transfer", id).notes(&note);
+        // Roadmap 208: a barcode line takes exactly that barcode's units (checked again here, under the stock lock).
+        let m = Movement::new(t.from_branch_id, *product_id, "transfer_out", -qty).item(*item_id).reference("transfer", id).notes(&note).barcode(code.as_deref());
         let applied = inventory::apply_full(&mut tx, ctx.tenant_id, Some(ctx.user_id), s.stock.allow_negative, Check::Available, m).await?;
-        // Roadmap 206: the barcodes leaving are received under the same barcodes at the destination.
-        inventory::record_allocation(&mut tx, ctx.tenant_id, "transfer", id, None, *product_id, &applied.parts).await?;
+        // Roadmap 206: the barcodes leaving a product line are received under the same barcodes at the destination
+        // (a barcode line is received under its own barcode).
+        if code.is_none() {
+            inventory::record_allocation(&mut tx, ctx.tenant_id, "transfer", id, None, *product_id, &applied.parts).await?;
+        }
     }
     sqlx::query("UPDATE transfers SET status='dispatched', dispatched_by=$2, dispatched_at=now() WHERE id=$1 AND tenant_id = $3")
         .bind(id)
@@ -711,11 +738,11 @@ struct ReceiptLine {
 /// Brings a dispatched transfer into the destination. Every dispatched unit is booked in (transfer_in); short and
 /// damaged units are then booked out at the destination as loss / damage with the reason, so the ledger explains
 /// every unit and only what arrived in good condition becomes sellable. Tracked units short or damaged are written off.
-async fn receive_inner(conn: &mut PgConnection, ctx: &Ctx, t: &TransferRow, items: &[(Uuid, Uuid, Option<Uuid>, i32)], r: &Receipt) -> AppResult<()> {
+async fn receive_inner(conn: &mut PgConnection, ctx: &Ctx, t: &TransferRow, items: &[Line], r: &Receipt) -> AppResult<()> {
     let note = format!("Transfer {} from {}", t.transfer_no, t.from_branch_name);
     let reason = r.reason.trim();
     for line in &r.lines {
-        let Some((_, _, _, qty)) = items.iter().find(|i| i.0 == line.id) else {
+        let Some((_, _, _, qty, _)) = items.iter().find(|i| i.0 == line.id) else {
             return Err(bad("A receipt line does not belong to this transfer"));
         };
         if line.short < 0 || line.damaged < 0 || line.short + line.damaged > *qty {
@@ -726,7 +753,7 @@ async fn receive_inner(conn: &mut PgConnection, ctx: &Ctx, t: &TransferRow, item
     if discrepancy && reason.chars().count() < 3 {
         return Err(bad("Explain what was short or damaged"));
     }
-    for (line_id, product_id, item_id, qty) in items {
+    for (line_id, product_id, item_id, qty, line_code) in items {
         let (short, damaged) = r.lines.iter().find(|l| l.id == *line_id).map_or((0, 0), |l| (l.short, l.damaged));
         if let Some(si) = item_id {
             let status = if short + damaged > 0 { "written_off" } else { "in_stock" };
@@ -739,7 +766,14 @@ async fn receive_inner(conn: &mut PgConnection, ctx: &Ctx, t: &TransferRow, item
                 .await?;
         }
         inventory::make_available(conn, ctx.tenant_id, *product_id, t.to_branch_id).await?;
-        let parts = if item_id.is_some() { vec![(None, *qty)] } else { inventory::take_back(conn, ctx.tenant_id, "transfer", t.id, None, *product_id, *qty).await? };
+        // Roadmap 208: a barcode line arrives under its barcode — added to the destination's balance for it, or starting one.
+        let parts = if item_id.is_some() {
+            vec![(None, *qty)]
+        } else if let Some(c) = line_code {
+            vec![(Some(c.clone()), *qty)]
+        } else {
+            inventory::take_back(conn, ctx.tenant_id, "transfer", t.id, None, *product_id, *qty).await?
+        };
         for (code, n) in &parts {
             let m = Movement::new(t.to_branch_id, *product_id, "transfer_in", *n).item(*item_id).reference("transfer", t.id).notes(&note).barcode(code.as_deref());
             inventory::apply(conn, ctx.tenant_id, Some(ctx.user_id), true, Check::None, m).await?;
@@ -747,7 +781,7 @@ async fn receive_inner(conn: &mut PgConnection, ctx: &Ctx, t: &TransferRow, item
         for (kind, n, label) in [("loss", short, "Short on arrival"), ("damage", damaged, "Damaged on arrival")] {
             if n > 0 {
                 let why = format!("{label} — {} ({reason})", t.transfer_no);
-                let m = Movement::new(t.to_branch_id, *product_id, kind, -n).item(*item_id).reference("transfer", t.id).notes(&why);
+                let m = Movement::new(t.to_branch_id, *product_id, kind, -n).item(*item_id).reference("transfer", t.id).notes(&why).barcode(line_code.as_deref());
                 inventory::apply(conn, ctx.tenant_id, Some(ctx.user_id), true, Check::None, m).await?;
             }
         }
@@ -852,6 +886,7 @@ async fn cancel(State(state): State<AppState>, ctx: Ctx, Path(id): Path<Uuid>, b
 }
 
 pub async fn on_approved(conn: &mut PgConnection, ctx: &Ctx, a: &ApprovalRow) -> AppResult<()> {
+    recheck(conn, ctx, a.entity_id).await?;
     let n = sqlx::query("UPDATE transfers SET status='approved', approved_by=$2, approved_at=now() WHERE id=$1 AND status='pending_approval' AND tenant_id = $3")
         .bind(a.entity_id)
         .bind(ctx.user_id)
@@ -861,6 +896,180 @@ pub async fn on_approved(conn: &mut PgConnection, ctx: &Ctx, a: &ApprovalRow) ->
         .rows_affected();
     if n == 0 {
         return Err(rule("This transfer is no longer awaiting approval"));
+    }
+    Ok(())
+}
+
+// ───────────────────────────── Source stock (roadmap 208) ─────────────────────────────
+
+/// What the source branch can still give transfers of one product: its stock, the units other transfers awaiting
+/// dispatch already hold, and per shared barcode its own units and those held by such transfers.
+struct SourceStock {
+    available: i32,
+    counted: bool,
+    unassigned: i32,
+    committed: i64,
+    /// (barcode, own units at the source, units on other transfers awaiting dispatch)
+    barcodes: Vec<(String, i32, i64)>,
+}
+
+impl SourceStock {
+    fn free(&self) -> i32 {
+        (i64::from(self.available) - self.committed).max(0) as i32
+    }
+    /// A barcode's units still free: its own (plus unassigned units while the product is not counted by barcode),
+    /// less other transfers' units under it — never more than the product's free units.
+    fn free_under(&self, code: &str) -> i32 {
+        let (own, held) = self.barcodes.iter().find(|b| b.0 == code).map_or((0, 0), |b| (b.1, b.2));
+        let pool = i64::from(own) + if self.counted { 0 } else { i64::from(self.unassigned) } - held;
+        (pool.max(0) as i32).min(self.free())
+    }
+}
+
+async fn source_stock(conn: &mut PgConnection, ctx: &Ctx, from: Uuid, product: Uuid, exclude: Option<Uuid>) -> AppResult<SourceStock> {
+    let (on_hand, reserved, counted): (i32, i32, bool) = sqlx::query_as(
+        "SELECT COALESCE(MAX(on_hand), 0), COALESCE(MAX(reserved), 0), COALESCE(bool_or(barcode_counted_at IS NOT NULL), false)
+           FROM stock_levels WHERE branch_id = $1 AND product_id = $2",
+    )
+    .bind(from)
+    .bind(product)
+    .fetch_one(&mut *conn)
+    .await?;
+    // Units on transfers from this branch that are submitted or approved but not dispatched yet.
+    let open: Vec<(Option<String>, i64)> = sqlx::query_as(
+        "SELECT ti.barcode, SUM(ti.quantity)::bigint FROM transfer_items ti JOIN transfers t ON t.id = ti.transfer_id
+          WHERE t.tenant_id = $1 AND t.from_branch_id = $2 AND ti.product_id = $3 AND t.status IN ('pending_approval','approved')
+            AND ($4::uuid IS NULL OR t.id <> $4)
+          GROUP BY ti.barcode",
+    )
+    .bind(ctx.tenant_id)
+    .bind(from)
+    .bind(product)
+    .bind(exclude)
+    .fetch_all(&mut *conn)
+    .await?;
+    let own: Vec<(String, i32)> = sqlx::query_as("SELECT barcode, on_hand FROM barcode_levels WHERE branch_id = $1 AND product_id = $2")
+        .bind(from)
+        .bind(product)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut codes = inventory::product_codes(conn, ctx.tenant_id, product).await?;
+    for (c, _) in &own {
+        if !codes.contains(c) {
+            codes.push(c.clone());
+        }
+    }
+    let held: i32 = own.iter().map(|o| o.1).sum();
+    Ok(SourceStock {
+        available: on_hand - reserved,
+        counted,
+        unassigned: (on_hand - held).max(0),
+        committed: open.iter().map(|o| o.1).sum(),
+        barcodes: codes
+            .into_iter()
+            .map(|c| {
+                let mine = own.iter().find(|o| o.0 == c).map_or(0, |o| o.1);
+                let on_transfers = open.iter().filter(|o| o.0.as_deref() == Some(c.as_str())).map(|o| o.1).sum();
+                (c, mine, on_transfers)
+            })
+            .collect(),
+    })
+}
+
+/// Roadmap 208: the units a transfer asks of one product at the source, checked when it is created and again when it is
+/// approved (dispatch checks once more under the stock lock): any quantity up to what is available — the source may be
+/// left at zero, never below — and per shared barcode only that barcode's units.
+#[allow(clippy::too_many_arguments)]
+async fn check_lines(conn: &mut PgConnection, ctx: &Ctx, from: Uuid, product: Uuid, name: &str, quantity: i32, counts: &BTreeMap<String, i32>, exclude: Option<Uuid>) -> AppResult<()> {
+    if let Some(code) = counts.iter().find(|(_, n)| **n <= 0).map(|(c, _)| c) {
+        return Err(bad(format!("Enter a quantity above zero for barcode {code}")));
+    }
+    inventory::lock(conn, ctx.tenant_id, from, product).await?;
+    let s = source_stock(conn, ctx, from, product, exclude).await?;
+    if quantity > s.free() {
+        let note = if s.committed > 0 { format!(" ({} more already on transfers awaiting dispatch)", s.committed) } else { String::new() };
+        return Err(if s.free() == 0 {
+            refused("Nothing to transfer", format!("No {name} is available for transfer at this branch{note}."))
+        } else {
+            rule(format!("Only {} × {name} available to transfer{note}", s.free()))
+        });
+    }
+    let mut per = 0;
+    for (code, n) in counts {
+        if !s.barcodes.iter().any(|b| b.0 == *code) {
+            return Err(rule(format!("{code} is not a barcode of {name}")));
+        }
+        let free = s.free_under(code);
+        if *n > free {
+            return Err(refused("Insufficient stock for this barcode", format!("{} ({code})", inventory::transfer_short(free))));
+        }
+        per += n;
+    }
+    if per > quantity {
+        return Err(bad(format!("The units per barcode add up to more than the {quantity} × {name} being transferred")));
+    }
+    if per < quantity && s.counted && !s.barcodes.is_empty() {
+        return Err(refused(
+            "Choose the barcodes",
+            format!("{name} is counted by barcode at this branch — say how many units of each barcode are transferred ({per} of {quantity})."),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct SourceQuery {
+    from_branch_id: Option<Uuid>,
+}
+
+/// Roadmap 208: per barcode, what the source branch can transfer of a product now (shown while preparing a transfer).
+async fn source_stock_route(State(state): State<AppState>, ctx: Ctx, Path(product_id): Path<Uuid>, Query(q): Query<SourceQuery>) -> AppResult<Json<Value>> {
+    ctx.require("stock.transfer")?;
+    let from = ctx.branch_or_current(q.from_branch_id)?;
+    let mut conn = state.db.acquire().await?;
+    let track: bool = sqlx::query_scalar("SELECT track_items FROM products WHERE id = $1 AND tenant_id = $2")
+        .bind(product_id)
+        .bind(ctx.tenant_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(AppError::NotFound("Product"))?;
+    let s = source_stock(&mut conn, &ctx, from, product_id, None).await?;
+    let held: i32 = s.barcodes.iter().map(|b| b.1).sum();
+    Ok(Json(json!({
+        "product_id": product_id,
+        "tracked_per_item": track,
+        "counted_by_barcode": s.counted,
+        "available": s.free(),
+        "on_transfers": s.committed,
+        "unassigned": s.unassigned,
+        "held_by_barcodes": held,
+        "barcodes": if track { vec![] } else { s.barcodes.iter().map(|(c, own, on)| json!({
+            "barcode": c, "own": own, "on_transfers": on, "available": s.free_under(c),
+        })).collect::<Vec<_>>() },
+    })))
+}
+
+/// Roadmap 208: on submission and on approval the source must still hold the units (and each barcode its units), less
+/// other transfers awaiting dispatch — so open transfers never promise the same stock twice.
+async fn recheck(conn: &mut PgConnection, ctx: &Ctx, id: Uuid) -> AppResult<()> {
+    // Roadmap 208: on approval the source must still hold the units (and each barcode its units), less other transfers
+    // awaiting dispatch — so approved transfers never promise the same stock twice.
+    let from: Uuid = sqlx::query_scalar("SELECT from_branch_id FROM transfers WHERE id = $1 AND tenant_id = $2").bind(id).bind(ctx.tenant_id).fetch_one(&mut *conn).await?;
+    let rows: Vec<(Uuid, String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT ti.product_id, p.name, ti.barcode, SUM(ti.quantity)::bigint FROM transfer_items ti JOIN products p ON p.id = ti.product_id
+          WHERE ti.transfer_id = $1 AND ti.stock_item_id IS NULL GROUP BY ti.product_id, p.name, ti.barcode",
+    )
+    .bind(id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut products: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
+    products.sort();
+    products.dedup();
+    for product in products {
+        let mine: Vec<&(Uuid, String, Option<String>, i64)> = rows.iter().filter(|r| r.0 == product).collect();
+        let total = mine.iter().map(|r| r.3 as i32).sum();
+        let counts: BTreeMap<String, i32> = mine.iter().filter_map(|r| r.2.clone().map(|c| (c, r.3 as i32))).collect();
+        check_lines(conn, ctx, from, product, &mine[0].1, total, &counts, Some(id)).await?;
     }
     Ok(())
 }

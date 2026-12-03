@@ -17,6 +17,15 @@ pub const BARCODE_SHORT_TITLE: &str = "Insufficient stock for this barcode";
 pub const BARCODE_NEEDED_TITLE: &str = "Scan the barcode";
 pub const BARCODE_NEEDED: &str = "This product's stock is kept per barcode at this branch — scan the barcode of each unit sold.";
 
+/// Roadmap 208: the refusal when a transfer asks more of a barcode than the source branch holds under it.
+pub fn transfer_short(available: i32) -> String {
+    match available.max(0) {
+        0 => "No stock is available for transfer under this barcode.".to_string(),
+        1 => "Only 1 unit is available under this barcode in the source branch.".to_string(),
+        n => format!("Only {n} units are available under this barcode in the source branch."),
+    }
+}
+
 /// Roadmap 207: the refusal when a sale asks more of a barcode than it holds at the branch.
 pub fn barcode_short(available: i32) -> String {
     let units = if available == 1 { "1 unit is".to_string() } else { format!("{} units are", available.max(0)) };
@@ -278,7 +287,8 @@ async fn spread(conn: &mut PgConnection, tenant_id: Uuid, level: Level, allow_ne
         // Roadmap 207: counted by barcode here — a barcode sells only its own units.
         let pool = if counted { own } else { own + unassigned };
         if need > pool && enforced {
-            return Err(refused(BARCODE_SHORT_TITLE, format!("{} ({code})", barcode_short(pool))));
+            let why = if m.kind == "transfer_out" { transfer_short(pool) } else { barcode_short(pool) };
+            return Err(refused(BARCODE_SHORT_TITLE, format!("{why} ({code})")));
         }
         let take = need.min(own);
         if take > 0 {

@@ -186,8 +186,9 @@ Any `/api/…` address without a route answers **404** `{"error":{"code":"not_fo
 | Method | Path |
 |---|---|
 | GET | `/api/transfers` |
-| POST | `/api/transfers` |
-| GET | `/api/transfers/{id}` |
+| POST | `/api/transfers` — `{from_branch_id?, to_branch_id, date?, notes?, submit, items: [{product_id, quantity, barcodes?, barcode_counts?, price_action?}]}`; roadmap 208: `barcode_counts` `{barcode: units}` puts units under shared barcodes (one line per barcode; the rest, if any, without a barcode); each must be above zero and within the barcode's free units at the source; a product counted by barcode needs them for every unit; a product appears once |
+| GET | `/api/transfers/stock/{product_id}?from_branch_id=` — roadmap 208: the source's transferable units: `available`, `on_transfers` (held by transfers awaiting dispatch), `unassigned`, `held_by_barcodes`, `counted_by_barcode`, `tracked_per_item`, and per barcode `{barcode, own, on_transfers, available}` (`stock.transfer`) |
+| GET | `/api/transfers/{id}` — items carry `barcode` (the shared barcode of a per-barcode line, or the tracked unit's code) |
 | POST | `/api/transfers/{id}/submit` |
 | POST | `/api/transfers/{id}/dispatch` |
 | POST | `/api/transfers/{id}/receive` — optional `{lines: [{id, short, damaged}], reason}` (no body = all arrived) |

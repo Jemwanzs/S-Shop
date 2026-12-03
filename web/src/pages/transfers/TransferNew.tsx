@@ -25,7 +25,28 @@ interface Line {
   product: StockLevel;
   quantity: number;
   barcodes: string[];
+  /** Roadmap 208: what the source can transfer per barcode, and the units chosen under each (plus units without one). */
+  stock?: SourceStock;
+  byCode?: Record<string, number>;
+  loose?: number;
 }
+
+/** Roadmap 208: GET /transfers/stock/{product} — the source branch's transferable units, per barcode. */
+interface SourceStock {
+  counted_by_barcode: boolean;
+  available: number;
+  on_transfers: number;
+  unassigned: number;
+  held_by_barcodes: number;
+  barcodes: { barcode: string; own: number; on_transfers: number; available: number }[];
+}
+
+/** Roadmap 208: the line is chosen per barcode — the product's stock is held under barcodes (or counted by barcode). */
+const perBarcode = (l: Line) => !!l.stock && !l.product.track_items && l.stock.barcodes.length > 0 && (l.stock.counted_by_barcode || l.stock.held_by_barcodes > 0);
+const lineQty = (l: Line) => (perBarcode(l) ? Object.values(l.byCode ?? {}).reduce((a, n) => a + n, 0) + (l.loose ?? 0) : l.quantity);
+export const transferShort = (n: number) =>
+  n <= 0 ? t("No stock is available for transfer under this barcode.")
+    : `${t("Only")} ${n} ${t(n === 1 ? "unit is available under this barcode in the source branch." : "units are available under this barcode in the source branch.")}`;
 
 /** Roadmap 176: both branches' prices for the products on the transfer. */
 interface PriceCheck {
@@ -63,6 +84,27 @@ export default function TransferNew() {
   const priceChanges = lines.filter((l) => choiceOf(l.product.product_id).action !== "keep");
 
   const update = (id: string, fn: (l: Line) => Line) => setLines((ls) => ls.map((l) => (l.product.product_id === id ? fn(l) : l)));
+  // Roadmap 208: per-barcode availability at the source, loaded when a product joins the transfer.
+  const loadStock = (id: string) =>
+    api<SourceStock>(`/transfers/stock/${id}`, { query: { from_branch_id: from } })
+      .then((s) => update(id, (x) => ({ ...x, stock: s, byCode: x.byCode ?? {}, loose: x.loose ?? 0, quantity: Math.min(x.quantity, s.available) })))
+      .catch(() => {});
+  const addLine = (product: StockLevel, quantity: number, barcodes: string[], code?: string) => {
+    setLines((ls) => [...ls, { product, quantity, barcodes, byCode: code ? { [code]: 1 } : {}, loose: 0 }]);
+    if (!product.track_items) void loadStock(product.product_id);
+  };
+  const [warn, setWarn] = useState<Record<string, string>>({});
+  // One barcode's units on a line, capped at what that barcode can give (and the product's transferable units).
+  const setCode = (l: Line, code: string, n: number) => {
+    const b = l.stock?.barcodes.find((x) => x.barcode === code);
+    const cap = b?.available ?? 0;
+    const others = lineQty(l) - (l.byCode?.[code] ?? 0);
+    const max = Math.max(0, Math.min(cap, (l.stock?.available ?? cap) - others));
+    const v = Math.max(0, Math.min(n, max));
+    setWarn((w) => ({ ...w, [`${l.product.product_id}:${code}`]: n > max ? transferShort(max) : "" }));
+    update(l.product.product_id, (x) => ({ ...x, byCode: { ...(x.byCode ?? {}), [code]: v } }));
+    return max;
+  };
 
   // Scanning adds products (product barcode) or specific units (item labels), checked against this branch's stock.
   const onScan = async (code: string): Promise<ScanOutcome> => {
@@ -74,6 +116,14 @@ export default function TransferNew() {
     }
     const p = r.product;
     if (!p.is_active || !p.transfer_allowed) return { tone: "error", title: `${p.name} cannot be transferred` };
+    // Roadmap 208: a shared barcode of a product already chosen per barcode adds one unit under that barcode.
+    const chosen = lines.find((l) => l.product.product_id === p.id);
+    if (chosen && perBarcode(chosen) && chosen.stock?.barcodes.some((b) => b.barcode === code)) {
+      const n = (chosen.byCode?.[code] ?? 0) + 1;
+      const max = setCode(chosen, code, n);
+      if (n > max) return { tone: "error", title: transferShort(max) };
+      return { tone: "success", title: `${p.name} · ${code} · ${n}` };
+    }
     let level = lines.find((l) => l.product.product_id === p.id)?.product;
     if (!level) {
       const found = await api<Paged<StockLevel>>("/stock", { query: { q: code, limit: 5, branch_id: from } }).catch(() => null);
@@ -88,16 +138,14 @@ export default function TransferNew() {
       if (!item.in_current_branch) return { tone: "error", title: `This item is at ${item.branch_name}` };
       if (item.status !== "in_stock") return { tone: "error", title: `This item is ${item.status.replace("_", " ")}` };
       if (lines.some((l) => l.barcodes.includes(code))) return { tone: "info", title: "Already on this transfer" };
-      setLines((ls) => ls.some((l) => l.product.product_id === p.id)
-        ? ls.map((l) => (l.product.product_id === p.id ? { ...l, barcodes: [...l.barcodes, code] } : l))
-        : [...ls, { product, quantity: 1, barcodes: [code] }]);
+      if (lines.some((l) => l.product.product_id === p.id)) update(p.id, (l) => ({ ...l, barcodes: [...l.barcodes, code] }));
+      else addLine(product, 1, [code]);
       return { tone: "success", title: `${p.name} added` };
     }
-    const current = lines.find((l) => l.product.product_id === p.id)?.quantity ?? 0;
-    if (current + 1 > product.available) return { tone: "error", title: `Only ${product.available} ${p.name} available here` };
-    setLines((ls) => ls.some((l) => l.product.product_id === p.id)
-      ? ls.map((l) => (l.product.product_id === p.id ? { ...l, quantity: l.quantity + 1 } : l))
-      : [...ls, { product, quantity: 1, barcodes: [] }]);
+    const current = chosen ? lineQty(chosen) : 0;
+    if (current + 1 > (chosen?.stock?.available ?? product.available)) return { tone: "error", title: `Only ${chosen?.stock?.available ?? product.available} ${p.name} available here` };
+    if (chosen) update(p.id, (l) => ({ ...l, quantity: l.quantity + 1 }));
+    else addLine(product, 1, [], code);
     return { tone: "success", title: `${p.name} · Qty ${current + 1}` };
   };
   const save = useMutation({
@@ -112,8 +160,10 @@ export default function TransferNew() {
           price_confirmed: confirmed,
           items: lines.map((l) => {
             const c = choiceOf(l.product.product_id);
+            // Roadmap 208: units per barcode (the server checks each barcode's units again).
+            const counts = perBarcode(l) ? Object.fromEntries(Object.entries(l.byCode ?? {}).filter(([, n]) => n > 0)) : undefined;
             return {
-              product_id: l.product.product_id, quantity: l.product.track_items ? l.barcodes.length : l.quantity, barcodes: l.barcodes,
+              product_id: l.product.product_id, quantity: l.product.track_items ? l.barcodes.length : lineQty(l), barcodes: l.barcodes, barcode_counts: counts,
               price_action: c.action, new_price: c.action === "custom" && c.price !== "" ? Number(c.price) : undefined,
             };
           }),
@@ -128,7 +178,7 @@ export default function TransferNew() {
   // What is still missing, in the order the screen asks for it (first one labels the action).
   const missing = [
     !lines.length && "Add products",
-    lines.some((l) => (l.product.track_items ? l.barcodes.length === 0 : l.quantity <= 0)) && "Enter quantities",
+    lines.some((l) => (l.product.track_items ? l.barcodes.length === 0 : lineQty(l) <= 0)) && "Enter quantities",
     !to && "Choose destination",
     priceChanges.some((l) => choiceOf(l.product.product_id).action === "custom" && choiceOf(l.product.product_id).price === "") && "Enter the new price",
     priceChanges.length > 0 && !confirmed && "Confirm the price change",
@@ -145,7 +195,7 @@ export default function TransferNew() {
             <ul className="mt-2 divide-y rounded-lg border">
               {results.data?.items.filter((r) => !lines.some((l) => l.product.product_id === r.product_id)).map((r) => (
                 <li key={r.product_id}>
-                  <button className="flex w-full justify-between px-3 py-2.5 text-start text-sm hover:bg-accent" onClick={() => { setLines([...lines, { product: r, quantity: 1, barcodes: [] }]); setQ(""); }}>
+                  <button className="flex w-full justify-between px-3 py-2.5 text-start text-sm hover:bg-accent" onClick={() => { addLine(r, 1, []); setQ(""); }}>
                     <span>{r.name}</span><span className="num text-muted-foreground">{count(r.available)} available</span>
                   </button>
                 </li>
@@ -158,19 +208,62 @@ export default function TransferNew() {
                 <div className="flex items-center gap-2">
                   <div className="min-w-0 flex-1">
                     <ProductName as="div" name={l.product.name} className="font-medium" />
-                    <div className="num text-xs text-muted-foreground">{count(l.product.available)} available</div>
+                    <div className="num text-xs text-muted-foreground">
+                      {count(l.stock?.available ?? l.product.available)} {t("available")}
+                      {!!l.stock?.on_transfers && <> · {count(l.stock.on_transfers)} {t("on other transfers")}</>}
+                      {perBarcode(l) && <> · <span className="font-medium text-foreground">{count(lineQty(l))} {t("chosen")}</span></>}
+                    </div>
                   </div>
-                  {l.product.track_items ? (
+                  {perBarcode(l) ? null : l.product.track_items ? (
                     <Button variant="outline" size="sm" onClick={() => setScanFor(l.product.product_id)}><ScanLine /> {t("Scan (")}{l.barcodes.length})</Button>
                   ) : (
                     <div className="flex items-center rounded-lg border">
                       <button className="p-2" onClick={() => update(l.product.product_id, (x) => ({ ...x, quantity: Math.max(1, x.quantity - 1) }))} aria-label="Less"><Minus className="h-3.5 w-3.5" /></button>
-                      <Input inputMode="numeric" className="num h-8 w-14 border-0 text-center" value={l.quantity} onChange={(e) => update(l.product.product_id, (x) => ({ ...x, quantity: Math.min(x.product.available, parseInt(e.target.value) || 0) }))} />
-                      <button className="p-2" onClick={() => update(l.product.product_id, (x) => ({ ...x, quantity: Math.min(x.product.available, x.quantity + 1) }))} aria-label="More"><Plus className="h-3.5 w-3.5" /></button>
+                      <Input inputMode="numeric" className="num h-8 w-14 border-0 text-center" value={l.quantity} onChange={(e) => update(l.product.product_id, (x) => ({ ...x, quantity: Math.min(x.stock?.available ?? x.product.available, parseInt(e.target.value) || 0) }))} />
+                      <button className="p-2" onClick={() => update(l.product.product_id, (x) => ({ ...x, quantity: Math.min(x.stock?.available ?? x.product.available, x.quantity + 1) }))} aria-label="More"><Plus className="h-3.5 w-3.5" /></button>
                     </div>
                   )}
                   <Button variant="ghost" size="icon-sm" onClick={() => setLines(lines.filter((x) => x !== l))} aria-label="Remove"><Trash2 /></Button>
                 </div>
+                {perBarcode(l) && l.stock && (
+                  <ul className="space-y-1.5 rounded-lg bg-muted/40 p-2" data-testid="transfer-barcodes">
+                    {l.stock.barcodes.map((b) => {
+                      const n = l.byCode?.[b.barcode] ?? 0;
+                      const key = `${l.product.product_id}:${b.barcode}`;
+                      return (
+                        <li key={b.barcode} className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="num text-sm [overflow-wrap:anywhere]">{b.barcode}</div>
+                              <div className="num text-xs text-muted-foreground">{count(b.available)} {t("available")}{b.on_transfers > 0 && <> · {count(b.on_transfers)} {t("on other transfers")}</>}</div>
+                            </div>
+                            <div className="flex shrink-0 items-center rounded-lg border bg-background">
+                              <button className="p-2 disabled:opacity-40" disabled={n <= 0} onClick={() => setCode(l, b.barcode, n - 1)} aria-label={`${t("Less")} ${b.barcode}`}><Minus className="h-3.5 w-3.5" /></button>
+                              <Input inputMode="numeric" className="num h-8 w-12 border-0 text-center" value={n} disabled={b.available <= 0} aria-label={`${t("Units under")} ${b.barcode}`}
+                                onChange={(e) => setCode(l, b.barcode, parseInt(e.target.value) || 0)} />
+                              <button className="p-2 disabled:opacity-40" disabled={b.available <= 0} onClick={() => setCode(l, b.barcode, n + 1)} aria-label={`${t("More")} ${b.barcode}`}><Plus className="h-3.5 w-3.5" /></button>
+                            </div>
+                          </div>
+                          {b.available <= 0 ? <p className="text-xs text-muted-foreground">{transferShort(0)}</p>
+                            : warn[key] ? <p className="text-xs text-destructive" role="alert">{warn[key]}</p> : null}
+                        </li>
+                      );
+                    })}
+                    {!l.stock.counted_by_barcode && l.stock.unassigned > 0 && (
+                      <li className="flex items-center gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm">{t("Without a barcode")}</div>
+                          <div className="num text-xs text-muted-foreground">{count(l.stock.unassigned)} {t("not yet assigned to a barcode")}</div>
+                        </div>
+                        <div className="flex shrink-0 items-center rounded-lg border bg-background">
+                          <button className="p-2" onClick={() => update(l.product.product_id, (x) => ({ ...x, loose: Math.max(0, (x.loose ?? 0) - 1) }))} aria-label={t("Less")}><Minus className="h-3.5 w-3.5" /></button>
+                          <span className="num w-12 text-center text-sm">{l.loose ?? 0}</span>
+                          <button className="p-2" onClick={() => update(l.product.product_id, (x) => ({ ...x, loose: Math.min(x.stock!.unassigned, (x.loose ?? 0) + 1, (x.stock!.available - lineQty(x)) + (x.loose ?? 0)) }))} aria-label={t("More")}><Plus className="h-3.5 w-3.5" /></button>
+                        </div>
+                      </li>
+                    )}
+                  </ul>
+                )}
                 {l.barcodes.length > 0 && (
                   <div className="flex flex-wrap gap-1.5">
                     {l.barcodes.map((b) => (

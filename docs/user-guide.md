@@ -136,7 +136,8 @@ Accurate stock built from a complete ledger of movements, never a number someone
 Move stock between branches with a controlled, traceable workflow.
 
 - Workflow: draft, approval, dispatch, in transit and received
-- Availability checked when the transfer is created and again on dispatch
+- Availability checked when the transfer is created, approved and dispatched; the last unit can be sent (the branch is left at zero), never more
+- Per barcode: each barcode shows the units it holds and they are sent and received under that same barcode; units already on transfers awaiting dispatch are not promised twice
 - The receiving branch confirms what arrived, including short or damaged items
 - Individually tracked items followed unit by unit
 - Notifications to receivers and to the person who created the transfer
@@ -590,6 +591,13 @@ Stock, transfers, approvals, expenses, customers and reports for your branches.
 1. Open Transfers and tap New transfer. Add products and quantities (or scan them).
 2. Choose the To branch, the Transfer date and a reason, then Submit for approval (or Save draft).
 3. After approval the sending branch taps Dispatch; the receiving branch taps Confirm receipt, or Receive with discrepancies to record anything short or damaged.
+
+#### Transfer a product with several barcodes
+
+1. New transfer: add the product. Each of its barcodes is listed with the units available under it at the source (units already on other transfers are left out).
+2. Set the units per barcode with − and + (or scan a barcode to add one under it). A barcode cannot give more than it holds: you see Only 1 unit is available under this barcode in the source branch. A barcode with none shows No stock is available for transfer under this barcode.
+3. Units under no barcode can be added under Without a barcode, unless the product was counted by barcode at the source. You may send every unit; the source is then at zero.
+4. Submit. Dispatch takes exactly those units from each barcode and the destination receives them under the same barcodes. Cancelling or rejecting releases them.
 
 #### See another branch's stock or products
 

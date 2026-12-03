@@ -22,6 +22,29 @@ Source branch (*From branch*, the person's branches; default the working branch)
 reason/notes, products with stock at the source (quantity steppers; tracked products are scanned unit by unit).
 Products must allow transfers and be sold at the destination. Save as draft or submit.
 
+## The last unit and barcode-level dispatch (roadmap 208)
+A transfer may take **every** unit the source holds — leaving it at zero is never an error; only going below zero is
+refused (*Nothing to transfer* when nothing is left). Quantities must be above zero, also per barcode.
+
+**Per barcode.** When a product's units are recorded under its shared barcodes at the source (received or counted by
+barcode), the form lists each barcode with its transferable units — what it holds, minus units already on other
+transfers awaiting dispatch — and a stepper per barcode (several barcodes of one product on one transfer; scanning a
+barcode adds one under it). A barcode can never give more than it holds: typing more keeps the maximum and shows
+*Only 1 unit is available under this barcode in the source branch.*; a barcode with none shows *No stock is available
+for transfer under this barcode.* Units under no barcode can be added under *Without a barcode* unless the product
+has been counted by barcode at the source — then every unit must be under a barcode (*Choose the barcodes*).
+
+**No double allocation.** Units on transfers *Pending approval* or *Approved* (not yet dispatched) are held: another
+transfer cannot take them (*N more already on transfers awaiting dispatch*). Cancelling or rejecting releases them at
+once — nothing had moved. Submitting and approving check again (a sale may have taken units meanwhile; approval is then
+refused with the barcode message), and dispatch checks under the stock lock, so two simultaneous transfers of the last
+unit cannot both go.
+
+**Dispatch and receipt.** Each barcode is its own transfer line. Dispatch takes exactly those units from that barcode
+at the source (`transfer_out` with the barcode); receipt books them under the **same barcode** at the destination
+(`transfer_in`), increasing its balance there or creating it under the existing product. Short or damaged units are
+written off under that barcode. The transfer, the approval card and the detail show each line's barcode.
+
 ## Selling prices at the destination (roadmap 176)
 *Selling prices at {destination}* shows each product's price at both branches. Per product: **Keep Destination Price**
 (default — a transfer never changes a price by itself), **Use Source Branch Price** or **Set Custom Destination

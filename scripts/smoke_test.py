@@ -7010,6 +7010,106 @@ check("reconciliation: no sale exceeded A's counted stock", not any(x_["product_
 check("reconciliation lists sales that drew on unassigned stock before a count, with an action", all("action" in x_ and x_["excess"] > 0 for x_ in rec7["sales"]))
 call("PUT", "/settings", {**call("GET", "/settings")["settings"], "sales": _s206["sales"], "stock": _s206["stock"]})
 
+step("Roadmap 208: transfers — the last unit, and barcode-level dispatch")
+_s208 = call("GET", "/settings")["settings"]
+call("PUT", "/settings", {**_s208, "stock": {**_s208["stock"], "allow_negative": False, "transfer_receipt_control": True}})
+for w_ in ("stock.add", "stock.transfer", "stock.adjust", "sale.cancel"):
+    call("PUT", f"/settings/workflows/{w_}", {"enabled": False, "levels": [{"approver_type": "admin"}], "min_amount": None, "conditions": {}})
+def trf208(items, expect=200, submit=True):
+    return call("POST", "/transfers", {"to_branch_id": b2, "items": items, "submit": submit}, expect=expect)
+def src208(pid, branch=None):
+    return call("GET", f"/transfers/stock/{pid}" + (f"?from_branch_id={branch}" if branch else ""))
+def bars208(pid, branch=None):
+    return {r_["barcode"]: r_["available"] for r_ in call("GET", f"/stock/barcodes/{pid}")["barcodes"] if r_["branch_id"] == (branch or BRANCH)}
+def onhand208(pid, branch=None):
+    return next((b_["on_hand"] for b_ in call("GET", f"/stock/barcodes/{pid}")["branches"] if b_["branch_id"] == (branch or BRANCH)), 0)
+# The last remaining unit of a product.
+p1 = call("POST", "/products", {"name": f"Last unit 208 {suffix}", "marked_price": 500})["result"]["id"]
+call("POST", "/stock/receive", {"product_id": p1, "quantity": 1})
+t1 = trf208([{"product_id": p1, "quantity": 1}])
+call("POST", f"/transfers/{t1['id']}/dispatch")
+call("POST", f"/transfers/{t1['id']}/receive", branch=b2)
+check("the last unit transfers: the source is left at zero (not refused), the destination has it", onhand208(p1) == 0 and onhand208(p1, b2) == 1, (onhand208(p1), onhand208(p1, b2)))
+r = trf208([{"product_id": p1, "quantity": 1}], expect=422)
+check("with no stock left the transfer is blocked", r["error"]["title"] == "Nothing to transfer", r)
+trf208([{"product_id": p1, "quantity": 0}], expect=400)
+trf208([{"product_id": p1, "quantity": -2}], expect=400)
+check("zero and negative quantities are rejected", True)
+# Product A: A1 1 · A2 2 · A3 4 (7).
+A1, A2, A3 = (f"208{suffix}A{n}" for n in "123")
+pa8 = call("POST", "/products", {"name": f"Product A 208 {suffix}", "marked_price": 1000, "barcode": A1})["result"]["id"]
+for c_ in (A2, A3):
+    call("POST", f"/products/{pa8}/barcodes", {"barcode": c_})
+call("POST", "/stock/receive", {"product_id": pa8, "quantity": 7, "barcodes": [A1, A2, A3], "barcode_counts": {A1: 1, A2: 2, A3: 4}})
+sv = src208(pa8)
+check("preparing a transfer shows each barcode's transferable units (1 / 2 / 4 of 7)", sv["available"] == 7 and {b_["barcode"]: b_["available"] for b_ in sv["barcodes"]} == {A1: 1, A2: 2, A3: 4}, sv)
+r = trf208([{"product_id": pa8, "quantity": 7, "barcode_counts": {A1: 7}}], expect=422)
+check("7 units under A1 (1 held) are refused although the product has 7", r["error"]["message"].startswith("Only 1 unit is available under this barcode in the source branch."), r)
+ta1 = trf208([{"product_id": pa8, "quantity": 1, "barcode_counts": {A1: 1}}])
+check("the single remaining unit under A1 is accepted", ta1["status"] == "approved", ta1)
+r = trf208([{"product_id": pa8, "quantity": 1, "barcode_counts": {A1: 1}}], expect=422)
+check("A1's unit is not promised twice (already on a transfer awaiting dispatch)", r["error"]["message"].startswith("No stock is available for transfer under this barcode."), r)
+ta2 = trf208([{"product_id": pa8, "quantity": 1, "barcode_counts": {A2: 1}}])
+r = trf208([{"product_id": pa8, "quantity": 2, "barcode_counts": {A2: 2}}], expect=422)
+check("A2: one unit on an open transfer leaves only 1 for another", r["error"]["message"].startswith("Only 1 unit is available"), r)
+call("POST", f"/transfers/{ta2['id']}/cancel", {"reason": "Changed plan"})
+ta3 = trf208([{"product_id": pa8, "quantity": 6, "barcode_counts": {A2: 2, A3: 4}}])
+check("after cancelling, both A2 units and all four A3 units go on one transfer", ta3["status"] == "approved", ta3)
+r = trf208([{"product_id": pa8, "quantity": 1, "barcode_counts": {A3: 0}}], expect=400)
+check("a zero quantity under a barcode is rejected", "above zero" in r["error"]["message"], r)
+d3 = call("GET", f"/transfers/{ta3['id']}")
+check("the transfer lists each barcode with its units", sorted((i_["barcode"], i_["quantity"]) for i_ in d3["items"]) == [(A2, 2), (A3, 4)], d3["items"])
+for t_ in (ta1, ta3):
+    call("POST", f"/transfers/{t_['id']}/dispatch")
+check("dispatched: the exact barcode units leave the source (all to zero)", bars208(pa8) == {A1: 0, A2: 0, A3: 0} and onhand208(pa8) == 0, bars208(pa8))
+call("POST", f"/transfers/{ta1['id']}/receive", branch=b2)
+line_a3 = next(i_["id"] for i_ in d3["items"] if i_["barcode"] == A3)
+call("POST", f"/transfers/{ta3['id']}/receive", {"lines": [{"id": line_a3, "short": 1}], "reason": "One box missing"}, branch=b2)
+check("received under the same barcodes at the destination (one A3 short): A1 1 · A2 2 · A3 3", bars208(pa8, b2) == {A1: 1, A2: 2, A3: 3} and onhand208(pa8, b2) == 6, bars208(pa8, b2))
+# Transfer back: the destination already holds these barcodes — its balances grow, no new records.
+tb = call("POST", "/transfers", {"from_branch_id": b2, "to_branch_id": BRANCH, "items": [{"product_id": pa8, "quantity": 3, "barcode_counts": {A2: 2, A3: 1}}], "submit": True}, branch=b2)
+call("POST", f"/transfers/{tb['id']}/dispatch", branch=b2)
+call("POST", f"/transfers/{tb['id']}/receive")
+check("back to the source: its existing barcode balances increase (A2 2, A3 1)", bars208(pa8) == {A1: 0, A2: 2, A3: 1} and bars208(pa8, b2) == {A1: 1, A2: 0, A3: 2}, (bars208(pa8), bars208(pa8, b2)))
+check("the other branch's units are reported per branch (isolation)", src208(pa8, b2)["available"] == 3 and src208(pa8)["available"] == 3)
+# Approval: stock promised to a pending transfer is not given twice; approval checks again.
+call("PUT", "/settings/workflows/stock.transfer", {"enabled": True, "levels": [{"approver_type": "admin"}], "min_amount": None, "conditions": {}})
+tp = trf208([{"product_id": pa8, "quantity": 2, "barcode_counts": {A2: 2}}])
+check("with approval on, the transfer waits for approval", tp["status"] == "pending_approval", tp)
+r = trf208([{"product_id": pa8, "quantity": 1, "barcode_counts": {A2: 1}}], expect=422)
+check("units on a transfer pending approval are not double-allocated", r["error"]["title"] == "Insufficient stock for this barcode", r)
+sold8 = call("POST", "/sales", {"items": [{"product_id": pa8, "quantity": 1, "unit_price": 1000, "barcode": A2, "scan_source": "scanner"}], "payment": {"method": "cash"}, "client_ref": str(uuid.uuid4())})
+r = call("POST", f"/approvals/{tp['approval_id']}/approve", {"comments": "ok"}, expect=422)
+check("a sale took one A2 unit meanwhile: approval is refused (only 1 left), nothing goes negative", "Only 1 unit is available" in r["error"]["message"], r)
+call("POST", f"/approvals/{tp['approval_id']}/reject", {"comments": "Not enough stock"})
+check("rejected: nothing moved", bars208(pa8)[A2] == 1 and call("GET", f"/transfers/{tp['id']}")["transfer"]["status"] == "rejected")
+call("PUT", "/settings/workflows/stock.transfer", {"enabled": False, "levels": [{"approver_type": "admin"}], "min_amount": None, "conditions": {}})
+# Concurrent transfers of the same last barcode unit: only one is accepted.
+def race208(_):
+    try:
+        return trf208([{"product_id": pa8, "quantity": 1, "barcode_counts": {A3: 1}}])
+    except AssertionError as e:
+        return {"error": str(e)}
+with _cf.ThreadPoolExecutor(2) as ex:
+    races8 = list(ex.map(race208, range(2)))
+check("two simultaneous transfers of A3's last unit: one accepted", sum(1 for x_ in races8 if "id" in x_) == 1, [str(x_)[:80] for x_ in races8])
+for x_ in races8:
+    if "id" in x_:
+        call("POST", f"/transfers/{x_['id']}/cancel", {"reason": "test"})
+# A product counted by barcode at the source must say which barcodes go.
+C1, C2 = f"208{suffix}C1", f"208{suffix}C2"
+pc8 = call("POST", "/products", {"name": f"Counted 208 {suffix}", "marked_price": 300, "barcode": C1})["result"]["id"]
+call("POST", f"/products/{pc8}/barcodes", {"barcode": C2})
+call("POST", "/stock/receive", {"product_id": pc8, "quantity": 3})
+call("POST", "/stock/count", {"lines": [{"product_id": pc8, "counted": 3, "scanned": True, "barcode_counts": {C1: 2, C2: 1}}], "reason": "Count by barcode"})
+r = trf208([{"product_id": pc8, "quantity": 3}], expect=422)
+check("counted by barcode: a transfer without barcodes is refused", r["error"]["title"] == "Choose the barcodes", r)
+tc = trf208([{"product_id": pc8, "quantity": 3, "barcode_counts": {C1: 2, C2: 1}}])
+call("POST", f"/transfers/{tc['id']}/dispatch")
+call("POST", f"/transfers/{tc['id']}/receive", branch=b2)
+check("all units of a counted product transfer, each under its barcode; the source is left at zero", bars208(pc8) == {C1: 0, C2: 0} and bars208(pc8, b2) == {C1: 2, C2: 1}, (bars208(pc8), bars208(pc8, b2)))
+call("PUT", "/settings", {**call("GET", "/settings")["settings"], "stock": _s208["stock"]})
+
 step("Roadmap 47: duplicate submissions refused by the server")
 dup_body = {"name": f"Dup {suffix}"}
 first_ = call("POST", "/categories", dup_body, repeat=True)

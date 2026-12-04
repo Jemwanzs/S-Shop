@@ -9,6 +9,10 @@ needed): what a user or operator notices, then the roadmap number and module lin
 
 ---
 
+## 2026-12-04
+
+- **Credit Sales shows the product on every record, and when it was recorded**: one-item credit sales and older credit sales now show *receipt · product* like the rest (long names wrap); a **Date recorded** column (the credit sale's own date) sits before the due date; search by customer, mobile (07… works), receipt, product name or code; filter by date recorded or due date; older credit sales covering several items in one record are counted in a note and left as they are (209, [credit sales](modules/03-credit-sales.md#credit-list)).
+
 ## 2026-12-03
 
 - **Transfers by barcode, down to the last unit**: the new-transfer form lists each barcode with the units it holds at the source and sends exactly those units, which arrive under the same barcodes at the destination; a barcode cannot give more than it holds (*Only 1 unit is available under this barcode in the source branch.* / *No stock is available for transfer under this barcode.*); units on transfers awaiting dispatch are not promised twice, approval checks stock again, and the source may be left at zero (208, [transfers](modules/08-transfers.md#the-last-unit-and-barcode-level-dispatch-roadmap-208)).

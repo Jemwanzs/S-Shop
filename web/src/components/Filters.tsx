@@ -67,6 +67,44 @@ export function PeriodFilter({ value, onChange, presets = PRESETS.map((p) => p[0
   );
 }
 
+/** Roadmap 209: one labelled date range as a chip (e.g. *Recorded*, *Due*): From / To, Apply or Clear. */
+export function DateRangeChip({ label, from, to, onChange }: { label: string; from?: string; to?: string; onChange: (from?: string, to?: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [a, setA] = useState(from ?? "");
+  const [b, setB] = useState(to ?? "");
+  const active = !!(from || to);
+  return (
+    <Popover open={open} onOpenChange={(o) => { setOpen(o); if (o) { setA(from ?? ""); setB(to ?? ""); } }}>
+      <PopoverTrigger asChild>
+        <Chip active={active}>
+          <CalendarRange className="h-3.5 w-3.5" />
+          {t(label)}{active && `: ${from && to && from === to ? from : `${from ?? "…"} → ${to ?? "…"}`}`}
+        </Chip>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-72 space-y-3">
+        <p className="text-sm font-medium">{t(label)}</p>
+        <label className="block text-sm">
+          <span className="label-caps">{t("From")}</span>
+          <Input type="date" value={a} max={b || undefined} onChange={(e) => setA(e.target.value)} aria-label={`${t(label)} ${t("From")}`} />
+        </label>
+        <label className="block text-sm">
+          <span className="label-caps">{t("To")}</span>
+          <Input type="date" value={b} min={a || undefined} onChange={(e) => setB(e.target.value)} aria-label={`${t(label)} ${t("To")}`} />
+        </label>
+        <div className="flex gap-2">
+          <Button variant="outline" className="flex-1" disabled={!active && !a && !b} onClick={() => { setA(""); setB(""); onChange(undefined, undefined); setOpen(false); }}>
+            {t("Clear")}
+          </Button>
+          <ActionButton className="flex-1" blockedBy={[!a && !b && "Choose a date", !!a && !!b && a > b && "Check the dates"]}
+            onAction={() => { onChange(a || undefined, b || undefined); setOpen(false); }}>
+            {t("Apply")}
+          </ActionButton>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 export const Chip = forwardRef<HTMLButtonElement, { active?: boolean; children: ReactNode } & React.ButtonHTMLAttributes<HTMLButtonElement>>(function Chip(
   { active, children, className, ...props },
   ref,

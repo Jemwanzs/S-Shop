@@ -410,7 +410,14 @@ export interface CreditRow {
   /** Roadmap 196: the one item (unit) this credit is for, when the sale has a credit per unpaid item. */
   sale_item_id?: Id | null;
   unit_no?: number | null;
+  /** Roadmap 209: per-item credits name their item; a whole-sale credit names the sale's products. */
   item_name?: string | null;
+  item_code?: string | null;
+  item_barcode?: string | null;
+  /** Units this record covers (1 for an item credit). */
+  units?: number;
+  /** The credit sale's own date (the sale's business date). */
+  recorded_on: string;
   /** Paid towards this item when the sale was recorded. */
   paid_at_sale?: Money;
 }

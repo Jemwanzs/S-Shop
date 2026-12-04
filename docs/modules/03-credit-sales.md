@@ -15,9 +15,24 @@ paid + balance) and as the first entry in the credit's payment history. The What
 `payment.method = "credit"`.
 
 ## Credit list
-Tabs: **Open** (default) · Overdue · Paid · Written off · All; search by customer, mobile or receipt.
+Tabs: **Open** (default) · Overdue · Paid · Written off · All. Search (roadmap 209) by customer name (first, other or
+full), mobile (typed locally, e.g. 07…, or internationally), receipt number, product name or product code — a product
+search on a sale with several item records lists only that product's records. Date filters: **Date recorded** and
+**Due date** (each a from/to range; Clear removes it). Status tabs, branch scope and role visibility apply as before.
 Header cards: total outstanding and overdue; **aging** bars (not due · 1–30 · 31–60 · 61–90 · 90+ days).
-Columns: customer, receipt, branch, salesperson, amount, paid, **balance**, due date, days outstanding, status.
+Columns: customer (with **receipt · product**), branch, salesperson, amount, paid, **balance**, **date recorded**, due
+date, days outstanding, status. Phones show the same as cards (receipt · product, then *Recorded … · due …*).
+
+**Product on every record (roadmap 209).** An item credit (roadmap 196) names its item. A credit kept for the whole
+sale — a one-item credit sale, a sale recorded before roadmap 196, an imported credit, or *One item per credit sale*
+off — names the sale's products from its receipt lines (as sold, with *× quantity*); the code and barcode are given when
+the sale has one line (individually tracked units masked). Long names wrap. **Date recorded** is the credit sale's own
+date (the sale's business date — a backdated sale keeps its date), never the date of a repayment or correction.
+
+**Several items in one record.** Open credits that cover several units in one record are counted in a note above the
+list. They are **not split automatically** into item records: how their past repayments divide between the items is not
+on record, so splitting would be a guess. Their products are listed together and they are repaid, recalled or written
+off as before. Nothing is changed in historical sales, payments, stock or loyalty.
 
 ## Credit detail
 **Product sold** (roadmap 178), below the outstanding balance: each item as recorded on the sale — photo, name and code at the time of sale, barcode (item barcodes masked), quantity, marked price, discount and the amount on credit; the name opens the product (with product permission); renamed or deactivated products are noted. Sale lines keep the name and code they were sold under (`sale_items.product_name` / `product_code`).

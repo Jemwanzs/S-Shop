@@ -72,6 +72,7 @@ Sell on credit with clear balances, due dates and repayment history for every cu
 - Write-offs controlled through approval workflows
 - Each credit sale shows the product sold — photo, name and code as sold, quantity, price, discount and the amount on credit — even after the product is renamed or repriced
 - One item per credit sale (switchable): a cart of several items on credit becomes separate credit sales, each settled on its own
+- The credit list shows each record's receipt and product, the date it was recorded and the due date; search by customer, mobile, receipt, product name or code, and filter by date recorded or due date
 - Settle a credit with a returned item the customer had paid for, or swap an item sold on credit for another product — previewed, approved where required, and linked in the history
 - Several items left partly on credit stay one sale and one receipt: the money received pays the cheapest items first and each item still owing gets its own credit, repaid or recalled on its own
 
@@ -449,6 +450,13 @@ Recording sales, payments, receipts, returns, credit and customer orders.
 1. Add the items and the customer (credit needs a customer).
 2. Choose Credit Sale, set the Due date and, if the customer pays part now, the deposit (Deposit now).
 3. Tap Complete sale. The balance appears under Credit Sales.
+
+#### Find a credit sale
+
+1. Open Credit Sales. Each record shows the customer, the receipt number and the product, the Date recorded (when the credit sale was made) and the Due date.
+2. Search by the customer's name, mobile (07… works), the receipt number, or a product's name or code.
+3. To narrow by date, tap Date recorded or Due date, choose From and To and tap Apply; Clear removes it. Open, Overdue, Paid and the other tabs still apply.
+4. A note above the list counts older credit sales that cover several items in one record: their products are listed together and they are settled as one, as before.
 
 #### Record a credit repayment
 

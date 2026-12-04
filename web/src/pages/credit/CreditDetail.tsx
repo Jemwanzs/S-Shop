@@ -216,10 +216,12 @@ export default function CreditDetail() {
         <div className="space-y-5">
           <Section title="Details">
             <KV label="Receipt"><Link to={`/sales/${c.sale_id}`} className="num text-primary">{c.receipt_no}</Link></KV>
-            {c.item_name && <KV label="Item on credit">{c.item_name}{c.unit_no && c.unit_no > 1 ? ` · ${t("unit")} ${c.unit_no}` : ""}</KV>}
-            <KV label={c.item_name ? "Item price" : "Original amount"}><span className="num">{money(c.original_amount)}</span></KV>
-            {c.item_name && toNum(c.paid_at_sale) > 0 && <KV label="Paid at the sale"><span className="num">{money(c.paid_at_sale)}</span></KV>}
+            {c.item_name && <KV label={(c.units ?? 1) > 1 ? "Items on credit" : "Item on credit"}><span className="[overflow-wrap:anywhere]">{c.item_name}{c.unit_no && c.unit_no > 1 ? ` · ${t("unit")} ${c.unit_no}` : ""}</span></KV>}
+            {c.item_barcode && <KV label="Barcode"><span className="num">{c.item_barcode}</span></KV>}
+            <KV label={c.sale_item_id ? "Item price" : "Original amount"}><span className="num">{money(c.original_amount)}</span></KV>
+            {c.sale_item_id && toNum(c.paid_at_sale) > 0 && <KV label="Paid at the sale"><span className="num">{money(c.paid_at_sale)}</span></KV>}
             {toNum(c.adjustments) > 0 && <KV label="Returns"><span className="num">−{money(c.adjustments)}</span></KV>}
+            <KV label="Date recorded">{date(c.recorded_on)}</KV>
             <KV label="Due date">{date(c.due_date)}</KV>
             <KV label="Days outstanding"><span className="num">{c.days_outstanding}</span></KV>
             <KV label="Branch">{c.branch_name}</KV>

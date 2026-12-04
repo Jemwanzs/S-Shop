@@ -7110,6 +7110,88 @@ call("POST", f"/transfers/{tc['id']}/receive", branch=b2)
 check("all units of a counted product transfer, each under its barcode; the source is left at zero", bars208(pc8) == {C1: 0, C2: 0} and bars208(pc8, b2) == {C1: 2, C2: 1}, (bars208(pc8), bars208(pc8, b2)))
 call("PUT", "/settings", {**call("GET", "/settings")["settings"], "stock": _s208["stock"]})
 
+step("Roadmap 209: Credit Sales — date recorded, product names on every record, search and date filters")
+import datetime as _dt
+_s209 = call("GET", "/settings")["settings"]
+_pm209 = _s209["sales"]["payment_methods"]
+for m_ in _pm209:
+    if m_["key"] in ("cash", "credit"):
+        m_["enabled"] = True
+call("PUT", "/settings", {**_s209, "sales": {**_s209["sales"], "payment_methods": _pm209, "credit_single_item": True, "credit_enabled": True}})
+today209 = _dt.date.fromisoformat(call("GET", "/dashboard?period=today")["today"])
+mob209 = "07" + str(int(time.time() * 1000) + 9)[-8:]
+cu209 = call("POST", "/customers", {"mobile": mob209, "first_name": "Ann", "other_names": f"Mulan{suffix}"})["id"]
+serum = call("POST", "/products", {"name": f"LA ROCHE B3 RETINOL SERUM ANTI WRINKLE 30ml {suffix} with a deliberately long product name that must wrap", "marked_price": 3500, "code": f"LRB3{suffix}"})["result"]["id"]
+gel = call("POST", "/products", {"name": f"LA ROCHE GEL MOUSSANT 400ml {suffix}", "marked_price": 3500})["result"]["id"]
+cam = call("POST", "/products", {"name": f"Aventus Creed For Her 75Ml {suffix}", "marked_price": 28000, "barcode": f"AV{suffix}209"})["result"]["id"]
+for p_ in (serum, gel, cam):
+    call("POST", "/stock/receive", {"product_id": p_, "quantity": 20})
+def credits209(**q):
+    qs = "&".join(f"{k}={v}" for k, v in {"status": "all", "limit": 200, **q}.items())
+    return call("GET", f"/credit?{qs}")
+def mine209(**q):
+    return [r_ for r_ in credits209(customer_id=cu209, **q)["items"]]
+# One item on credit (the 196 design keeps one record for the whole sale): it still names its product.
+s1 = call("POST", "/sales", {"customer_id": cu209, "items": [{"product_id": cam, "quantity": 1, "unit_price": 28000, "barcode": f"AV{suffix}209", "scan_source": "scanner"}],
+                             "payment": {"method": "credit"}, "deposit": {"amount": 8000, "method": "cash"}, "client_ref": str(uuid.uuid4())})
+c1 = next(r_ for r_ in mine209() if r_["sale_id"] == s1["sale"]["id"])
+check("a one-item credit sale names its product, code and barcode (it had only the receipt number)", c1["item_name"].startswith("Aventus Creed For Her 75Ml") and c1["units"] == 1
+      and c1["item_barcode"] == f"AV{suffix}209", (c1["item_name"], c1["item_barcode"], c1["units"]))
+check("date recorded is the credit sale's date", c1["recorded_on"] == str(today209), c1["recorded_on"])
+# Several items, one product twice: a record per unit owing, each named; balances add up to the sale's balance.
+s2 = call("POST", "/sales", {"customer_id": cu209, "items": [{"product_id": serum, "quantity": 2, "unit_price": 3500}, {"product_id": gel, "quantity": 1, "unit_price": 3500}],
+                             "payment": {"method": "split"}, "payments": [{"method": "cash", "amount": 4000}], "on_credit": True, "client_ref": str(uuid.uuid4())})
+c2 = [r_ for r_ in mine209() if r_["sale_id"] == s2["sale"]["id"]]
+check("split payment, rest on credit: every unit still owing is its own named record (one of three units fully paid)", len(c2) == 2 and all(r_["item_name"] and r_["units"] == 1 for r_ in c2)
+      and all(r_["item_name"].startswith(("LA ROCHE B3", "LA ROCHE GEL")) for r_ in c2), [(r_["item_name"][:20], r_["balance"]) for r_ in c2])
+check("item balances add up to the sale's outstanding balance (10,500 − 4,000)", sum(float(r_["balance"]) for r_ in c2) == 6500 == float(s2["credit"]["balance"]))
+check("cheapest first: 4,000 clears one 3,500 unit and 500 of the next", sorted(float(r_["paid_at_sale"]) for r_ in c2) == [0, 500], sorted(float(r_["paid_at_sale"]) for r_ in c2))
+# Backdated sale: date recorded is the sale's date; a repayment later does not move it.
+d3 = today209 - _dt.timedelta(days=3)
+old209 = call("POST", "/products", {"name": f"Old stock lotion {suffix}", "marked_price": 3500})["result"]["id"]
+call("POST", "/stock/receive", {"product_id": old209, "quantity": 2, "date_received": str(today209 - _dt.timedelta(days=10))})
+s3 = call("POST", "/sales", {"customer_id": cu209, "items": [{"product_id": old209, "quantity": 1, "unit_price": 3500}], "payment": {"method": "credit"},
+                             "sale_date": str(d3), "client_ref": str(uuid.uuid4())})
+c3 = next(r_ for r_ in mine209() if r_["sale_id"] == s3["sale"]["id"])
+call("POST", f"/credit/{c3['id']}/payments", {"amount": 1000, "method": "cash"})
+c3b = next(r_ for r_ in mine209() if r_["sale_id"] == s3["sale"]["id"])
+check("a backdated credit sale shows its own date; a repayment does not change it", c3b["recorded_on"] == str(d3) and float(c3b["amount_paid"]) == 1000, (c3b["recorded_on"], str(d3)))
+# Per-item credit switched off: one record for several items lists all its products and is flagged for review.
+call("PUT", "/settings", {**call("GET", "/settings")["settings"], "sales": {**call("GET", "/settings")["settings"]["sales"], "credit_single_item": False}})
+before_flag = credits209()["summary"].get("several_items", 0)
+s4 = call("POST", "/sales", {"customer_id": cu209, "items": [{"product_id": serum, "quantity": 2, "unit_price": 3500}, {"product_id": gel, "quantity": 1, "unit_price": 3500}],
+                             "payment": {"method": "credit"}, "client_ref": str(uuid.uuid4())})
+call("PUT", "/settings", {**call("GET", "/settings")["settings"], "sales": {**call("GET", "/settings")["settings"]["sales"], "credit_single_item": True}})
+c4 = [r_ for r_ in mine209() if r_["sale_id"] == s4["sale"]["id"]]
+check("one record for several items names every product with its quantity", len(c4) == 1 and "LA ROCHE B3" in c4[0]["item_name"] and "× 2" in c4[0]["item_name"]
+      and "GEL MOUSSANT" in c4[0]["item_name"] and c4[0]["units"] == 3 and c4[0]["item_code"] is None, c4[0]["item_name"] if c4 else c4)
+check("it is flagged for review (not split automatically); balances unchanged", credits209()["summary"]["several_items"] == before_flag + 1 and float(c4[0]["balance"]) == 10500)
+# Search: customer name (full), mobile, receipt, product name, product code.
+def found209(term):
+    return {r_["sale_id"] for r_ in credits209(q=urllib.parse.quote(term))["items"]}
+check("search by full customer name", {s1["sale"]["id"], s2["sale"]["id"]} <= found209(f"Ann Mulan{suffix}"))
+check("search by mobile (as typed locally)", s1["sale"]["id"] in found209(mob209))
+check("digits inside a product name never match a customer's mobile", found209(f"Aventus Creed For Her 75Ml {suffix} {mob209[-6:]}") == set())
+check("search by receipt number", found209(s3["sale"]["receipt_no"]) >= {s3["sale"]["id"]})
+check("search by product name finds item records and whole-sale records", found209(f"Aventus Creed For Her 75Ml {suffix}") == {s1["sale"]["id"]}
+      and {s4["sale"]["id"]} <= found209(f"RETINOL SERUM ANTI WRINKLE 30ml {suffix}"))
+check("search by product code", {s4["sale"]["id"]} <= found209(f"LRB3{suffix}") and s1["sale"]["id"] not in found209(f"LRB3{suffix}"))
+r_gel = [r_ for r_ in credits209(q=urllib.parse.quote(f"GEL MOUSSANT 400ml {suffix}"))["items"] if r_["sale_id"] == s2["sale"]["id"]]
+check("a product search on a several-item sale lists only that product's item records", len(r_gel) == sum(1 for r_ in c2 if r_["item_name"].startswith("LA ROCHE GEL"))
+      and all(r_["item_name"].startswith("LA ROCHE GEL") for r_ in r_gel), [r_["item_name"][:20] for r_ in r_gel])
+# Date filters: date recorded and due date.
+mine_rec = {r_["sale_id"] for r_ in mine209(recorded_from=str(d3), recorded_to=str(d3))}
+check("date recorded filter", mine_rec == {s3["sale"]["id"]}, mine_rec)
+mine_new = {r_["sale_id"] for r_ in mine209(recorded_from=str(today209))}
+check("date recorded from today leaves out the backdated sale", s3["sale"]["id"] not in mine_new and s1["sale"]["id"] in mine_new)
+due1 = c1["due_date"]
+check("due date filter", all(r_["due_date"] == due1 for r_ in mine209(due_from=due1, due_to=due1)) and c1["id"] in {r_["id"] for r_ in mine209(due_from=due1, due_to=due1)})
+check("filters keep status and visibility: open only", all(r_["status"] in ("outstanding", "partially_paid", "overdue") for r_ in credits209(status="open", recorded_from=str(d3))["items"]))
+# Detail carries the same.
+d1 = call("GET", f"/credit/{c1['id']}")["credit"]
+check("credit detail has date recorded and the product", d1["recorded_on"] == str(today209) and d1["item_name"].startswith("Aventus"))
+call("PUT", "/settings", {**call("GET", "/settings")["settings"], "sales": _s209["sales"]})
+
 step("Roadmap 47: duplicate submissions refused by the server")
 dup_body = {"name": f"Dup {suffix}"}
 first_ = call("POST", "/categories", dup_body, repeat=True)

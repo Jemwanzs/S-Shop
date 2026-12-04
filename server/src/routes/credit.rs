@@ -59,6 +59,14 @@ pub struct CreditRow {
     pub item_name: Option<String>,
     /// Paid towards this item when the sale was recorded (from the sale's payments, cheapest items first).
     pub paid_at_sale: Decimal,
+    /// Roadmap 209: the credit sale's own date (the sale's business date — backdated sales keep their date), never
+    /// the date of a repayment or correction.
+    pub recorded_on: NaiveDate,
+    /// Roadmap 209: the product code and barcode of this credit's item (one-line sales: the sale's line).
+    pub item_code: Option<String>,
+    pub item_barcode: Option<String>,
+    /// Roadmap 209: units this record covers — 1 for an item credit; a whole-sale credit covers all the sale's units.
+    pub units: i64,
 }
 
 pub const CREDIT_SELECT: &str = "SELECT cs.id, cs.sale_id, s.receipt_no, cs.customer_id,
@@ -68,8 +76,21 @@ pub const CREDIT_SELECT: &str = "SELECT cs.id, cs.sale_id, s.receipt_no, cs.cust
         ($2::date - (cs.created_at AT TIME ZONE $3)::date) AS days_outstanding,
         CASE WHEN cs.status IN ('outstanding','partially_paid') AND cs.due_date < $2 THEN 'overdue' ELSE cs.status END AS status,
         cs.created_at, cs.recall_state, cs.sale_item_id, cs.unit_no,
-        (SELECT COALESCE(si.product_name, p2.name) FROM sale_items si JOIN products p2 ON p2.id = si.product_id WHERE si.id = cs.sale_item_id) AS item_name,
-        cs.paid_at_sale
+        CASE WHEN cs.sale_item_id IS NOT NULL
+             THEN (SELECT COALESCE(si.product_name, p2.name) FROM sale_items si JOIN products p2 ON p2.id = si.product_id WHERE si.id = cs.sale_item_id)
+             -- Roadmap 209: a credit for the whole sale (a one-item sale, a sale recorded before roadmap 196, an imported
+             -- one) names the sale's products from its receipt lines.
+             ELSE (SELECT string_agg(COALESCE(si.product_name, p2.name) || CASE WHEN si.quantity > 1 THEN ' × ' || si.quantity ELSE '' END,
+                                     ', ' ORDER BY COALESCE(si.product_name, p2.name), si.id)
+                   FROM sale_items si JOIN products p2 ON p2.id = si.product_id WHERE si.sale_id = cs.sale_id) END AS item_name,
+        cs.paid_at_sale,
+        s.business_date AS recorded_on,
+        (SELECT COALESCE(si.product_code, p2.code) FROM sale_items si JOIN products p2 ON p2.id = si.product_id
+          WHERE si.id = cs.sale_item_id OR (cs.sale_item_id IS NULL AND si.sale_id = cs.sale_id AND (SELECT COUNT(*) FROM sale_items x WHERE x.sale_id = cs.sale_id) = 1)) AS item_code,
+        (SELECT CASE WHEN si.stock_item_id IS NOT NULL THEN mask_item(si.barcode) ELSE si.barcode END FROM sale_items si
+          WHERE si.id = cs.sale_item_id OR (cs.sale_item_id IS NULL AND si.sale_id = cs.sale_id AND (SELECT COUNT(*) FROM sale_items x WHERE x.sale_id = cs.sale_id) = 1)) AS item_barcode,
+        CASE WHEN cs.sale_item_id IS NOT NULL THEN 1::bigint
+             ELSE (SELECT COALESCE(SUM(si.quantity), 0)::bigint FROM sale_items si WHERE si.sale_id = cs.sale_id) END AS units
     FROM credit_sales cs JOIN sales s ON s.id = cs.sale_id JOIN customers c ON c.id = cs.customer_id
     JOIN branches b ON b.id = cs.branch_id LEFT JOIN users u ON u.id = s.owner_id";
 
@@ -79,6 +100,11 @@ struct ListQuery {
     status: Option<String>,
     branch_id: Option<Uuid>,
     customer_id: Option<Uuid>,
+    /// Roadmap 209: the credit sale's date (recorded) and due date, each an inclusive range.
+    recorded_from: Option<NaiveDate>,
+    recorded_to: Option<NaiveDate>,
+    due_from: Option<NaiveDate>,
+    due_to: Option<NaiveDate>,
     #[serde(flatten)]
     page: Page,
 }
@@ -99,8 +125,14 @@ async fn list(State(state): State<AppState>, ctx: Ctx, Query(q): Query<ListQuery
                   WHEN 'overdue' THEN cs.status IN ('outstanding','partially_paid') AND cs.due_date < $2
                   ELSE cs.status = $5 END)
            AND ($6::uuid IS NULL OR cs.customer_id = $6)
-           AND ($7::text IS NULL OR c.first_name ILIKE $7 OR c.mobile ILIKE $7 OR s.receipt_no ILIKE $7)
+           AND ($7::text IS NULL OR TRIM(c.first_name || ' ' || c.other_names) ILIKE $7 OR c.mobile ILIKE $7 OR s.receipt_no ILIKE $7
+                OR ($15::text IS NOT NULL AND c.mobile LIKE '%' || $15 || '%')
+                OR EXISTS (SELECT 1 FROM sale_items si JOIN products p3 ON p3.id = si.product_id
+                           WHERE si.sale_id = cs.sale_id AND (cs.sale_item_id IS NULL OR si.id = cs.sale_item_id)
+                             AND (COALESCE(si.product_name, p3.name) ILIKE $7 OR COALESCE(si.product_code, p3.code) ILIKE $7 OR p3.name ILIKE $7 OR p3.code ILIKE $7)))
            AND ($10::uuid IS NULL OR s.owner_id = $10)
+           AND ($11::date IS NULL OR s.business_date >= $11) AND ($12::date IS NULL OR s.business_date <= $12)
+           AND ($13::date IS NULL OR cs.due_date >= $13) AND ($14::date IS NULL OR cs.due_date <= $14)
          ORDER BY cs.due_date, cs.created_at LIMIT $8 OFFSET $9"
     ))
     .bind(ctx.tenant_id)
@@ -113,6 +145,20 @@ async fn list(State(state): State<AppState>, ctx: Ctx, Query(q): Query<ListQuery
     .bind(q.page.limit())
     .bind(q.page.offset())
     .bind(vis.owner)
+    .bind(q.recorded_from)
+    .bind(q.recorded_to)
+    .bind(q.due_from)
+    .bind(q.due_to)
+    // Roadmap 209: a mobile typed in local form (07…) finds the number stored internationally (+2547…).
+    // Only a term that is a phone number (digits, spaces, +, -) — never digits inside a product name or receipt.
+    .bind(
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| s.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '+' | '-')))
+            .map(|s| s.chars().filter(char::is_ascii_digit).collect::<String>())
+            .filter(|d| d.len() >= 6)
+            .map(|d| d[d.len().saturating_sub(9)..].to_string()),
+    )
     .fetch_all(&state.db)
     .await?;
     let (outstanding, overdue): (Decimal, Decimal) = sqlx::query_as(
@@ -127,8 +173,21 @@ async fn list(State(state): State<AppState>, ctx: Ctx, Query(q): Query<ListQuery
     .bind(vis.owner)
     .fetch_one(&state.db)
     .await?;
+    // Roadmap 209: open credits recorded as one record for a sale of several units (before per-item credit, imported,
+    // or per-item credit switched off). They are listed with all their products and never split automatically — how
+    // past repayments would divide between the items is not on record, so they are left for review.
+    let several: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM credit_sales cs WHERE cs.tenant_id = $1 AND cs.branch_id = ANY($2) AND cs.status IN ('outstanding','partially_paid')
+           AND cs.sale_item_id IS NULL AND (SELECT COALESCE(SUM(si.quantity), 0) FROM sale_items si WHERE si.sale_id = cs.sale_id) > 1
+           AND ($3::uuid IS NULL OR EXISTS (SELECT 1 FROM sales s WHERE s.id = cs.sale_id AND s.owner_id = $3))",
+    )
+    .bind(ctx.tenant_id)
+    .bind(&branches)
+    .bind(vis.owner)
+    .fetch_one(&state.db)
+    .await?;
     let page: Paged<CreditRow> = rows.into();
-    Ok(Json(json!({ "items": page.items, "total": page.total, "summary": { "outstanding": outstanding, "overdue": overdue } })))
+    Ok(Json(json!({ "items": page.items, "total": page.total, "summary": { "outstanding": outstanding, "overdue": overdue, "several_items": several } })))
 }
 
 async fn load(conn: &mut PgConnection, ctx: &Ctx, id: Uuid) -> AppResult<CreditRow> {

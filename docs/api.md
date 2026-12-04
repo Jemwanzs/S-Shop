@@ -265,7 +265,7 @@ Any `/api/…` address without a route answers **404** `{"error":{"code":"not_fo
 
 | Method | Path |
 |---|---|
-| GET | `/api/credit` |
+| GET | `/api/credit` — `status`, `q` (customer name, mobile, receipt, product name or code), `customer_id`, `branch_id`, roadmap 209: `recorded_from`, `recorded_to`, `due_from`, `due_to` (dates, inclusive). Rows (and `GET /api/credit/{id}`'s `credit`) carry `recorded_on` (the sale's business date), `item_name` (the item; whole-sale credits: the sale's products), `item_code`, `item_barcode`, `units`; `summary.several_items` counts open credits covering several units in one record |
 | GET | `/api/credit/aging` |
 | PUT | `/api/website/stock` `{setting: in_stock_only \| limit_cart_to_stock \| show_stock_quantity, on}` — roadmap 181, saved at once (`website.products`) |
 | POST | `/api/site/cart/check` `{items: [{product_id, quantity}]}` — roadmap 181: per line `ok`, `max`, `message` (public) |
